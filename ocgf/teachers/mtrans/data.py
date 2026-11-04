@@ -222,8 +222,14 @@ class ObjectDataset(Dataset):
 
         # crop original image by the obj's 2D box
         box_size = max(b - t, r - l)
-        img = torch.nn.functional.interpolate(img, scale_factor=S / box_size, mode='bilinear', align_corners=True,
-                                              recompute_scale_factor=False)[:, :, :S, :S]
+        if min(b - t, r - l) * S / box_size >= 1:
+            img = torch.nn.functional.interpolate(img, scale_factor=S / box_size, mode='bilinear', align_corners=True,
+                                                  recompute_scale_factor=False)[:, :, :S, :S]
+        else:
+            # OCGF: a sliver box (e.g. 147 x 1 px, cut off at the image edge) would scale its short side to 0 px;
+            # keep at least one pixel. Other boxes take the original path unchanged.
+            size = (min(S, max(1, round((b - t) * S / box_size))), min(S, max(1, round((r - l) * S / box_size))))
+            img = torch.nn.functional.interpolate(img, size=size, mode='bilinear', align_corners=True)
         h, w = img.shape[-2:]
         num_padding = (int(np.floor((S - w) / 2)), int(np.ceil((S - w) / 2)), int(np.floor((S - h) / 2)), int(np.ceil((S - h) / 2)))
         img = torch.nn.functional.pad(img, num_padding)     # zero-padding to make it square

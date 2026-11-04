@@ -44,6 +44,21 @@ def test_boxes_without_enough_points_are_listed_without_a_3d_box(trained, tmp_pa
     assert rows and all(r["status"] == "too_few_points" and r["box"] is None for r in rows)
 
 
+def test_a_sliver_box_at_the_image_edge_still_gets_a_3d_box(trained, tmp_path):
+    """A detection 147 px tall and under 1 px wide (cut off at the image edge) once scaled its width to 0 px and
+    crashed inference on KITTI-360 (2026-11-04)."""
+    import numpy as np
+    from ocgf.teachers.detector2d.mapping import Detections
+    model, meta, frames, _ = trained
+    fid = kitti_fid(8)
+    _, uv = frames.projected(fid)
+    u, v = uv[len(uv) // 2]                                   # a column where LiDAR points project
+    sliver = Detections(np.array([[u - 0.4, v - 70.0, u + 0.4, v + 77.0]]), np.array([0.3]), ["pedestrian"])
+    infer(model, meta, frames, detection_objects({fid: sliver}, [fid]), tmp_path / "s.jsonl", log=quiet)
+    (row,) = read_objects(tmp_path / "s.jsonl")[fid]
+    assert row["status"] == "ok" and len(row["box"]) == 7 and 0 <= row["conf_iou_raw"] <= 1
+
+
 def test_kitti360_frames_adapter():
     class Seq:
         camera = "cam"
