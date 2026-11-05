@@ -11,12 +11,28 @@ occluder's appearance.
 """
 from __future__ import annotations
 
+import time
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+DINOV2_HUB = "facebookresearch/dinov2:main"
+
+
+def load_dinov2(name: str, attempts: int = 5, wait: float = 15.0, log=print):
+    """DINOv2 from torch.hub, retried with growing waits: GitHub and the weights server sometimes time out (HTTP 504
+    on Kaggle, 2026-11-05). The branch is named, so a cached copy loads without asking GitHub for its default branch."""
+    for k in range(attempts):
+        try:
+            return torch.hub.load(DINOV2_HUB, name, verbose=False)
+        except OSError as e:                    # urllib's URLError and HTTPError, connection resets
+            if k == attempts - 1:
+                raise
+            log(f"loading {name} from torch.hub failed ({e}); retrying in {wait * 2 ** k:.0f} s")
+            time.sleep(wait * 2 ** k)
 
 
 class DinoBackbone(nn.Module):
@@ -25,7 +41,7 @@ class DinoBackbone(nn.Module):
 
     def __init__(self, name: str = "dinov2_vits14_reg"):
         super().__init__()
-        self.model = torch.hub.load("facebookresearch/dinov2", name, verbose=False)
+        self.model = load_dinov2(name)
         self.out_channels = int(self.model.embed_dim)
         for p in self.model.parameters():
             p.requires_grad_(False)

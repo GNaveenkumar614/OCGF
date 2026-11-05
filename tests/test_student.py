@@ -183,3 +183,23 @@ def test_each_lifting_runs_in_the_gated_model(lifting):
     assert out["road"].shape == (2, 16, 16)
     assert (out["gate_w"][:, 0][~out["valid_camera"]] == 0).all()
 
+
+
+def test_the_backbone_download_is_retried_and_names_the_branch(monkeypatch):
+    """torch.hub once answered HTTP 504 on Kaggle (2026-11-05) and lost a run after 26 min of record building."""
+    import urllib.error
+    from ocgf.models import camera as cam_mod
+    calls = []
+
+    def flaky(repo, name, verbose=True):
+        calls.append(repo)
+        if len(calls) < 3:
+            raise urllib.error.HTTPError("https://github.com", 504, "Gateway Time-out", None, None)
+        return "model"
+
+    monkeypatch.setattr(cam_mod.torch.hub, "load", flaky)
+    assert cam_mod.load_dinov2("dinov2_vits14_reg", wait=0, log=lambda m: None) == "model"
+    assert calls == ["facebookresearch/dinov2:main"] * 3          # a named branch: a cached copy needs no GitHub call
+    calls.clear()
+    with pytest.raises(urllib.error.HTTPError):
+        cam_mod.load_dinov2("dinov2_vits14_reg", attempts=2, wait=0, log=lambda m: None)

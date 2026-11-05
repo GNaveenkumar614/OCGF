@@ -35,8 +35,9 @@ from ocgf.models.student import Student
 from ocgf.training.data import StudentFrames, previous_frames
 from ocgf.training.experiment import load_config, resolve
 from ocgf.training.targets import build_targets, read_road_label, save_record
-from ocgf.training.train import train
+from ocgf.training.train import seed_everything, train
 from ocgf.utils.provenance import write_manifest
+from ocgf.utils.staging import parallel_copy
 
 
 def file_logger(path: Path):
@@ -71,8 +72,11 @@ def object_source(path: Path) -> dict:
     return {"file": str(path), **{k: m.get(k) for k in ("checkpoint_sha256", "epoch", "detections_sha256", "min_score")}}
 
 
-def ensure_records(seq, frames, label_dir: Path, rec_dir: Path, res, objects, obj_src, log) -> None:
-    """Build the BEV record of every frame that has none; refuse records built with another configuration."""
+def ensure_records(seq, frames, label_dir: Path, rec_dir: Path, res, objects, obj_src, log, stage_dir: Path | None = None,
+                   threads: int = 32) -> None:
+    """Build the BEV record of every frame that has none; refuse records built with another configuration. With
+    stage_dir, the road labels are copied there first with parallel readers (read one by one from /kaggle/input they
+    took about 1 s each)."""
     rec_dir.mkdir(parents=True, exist_ok=True)
     uses_boxes = res.inputs.box_occluders or res.targets.box_targets
     want = {"bev_inputs": res.inputs.to_dict(), "targets": res.targets.to_dict(),
@@ -86,6 +90,10 @@ def ensure_records(seq, frames, label_dir: Path, rec_dir: Path, res, objects, ob
     todo = [f for f in frames if not (rec_dir / f"{f:010d}.npz").exists()]
     if not todo:
         return
+    if stage_dir is not None:
+        log(f"{seq.sequence}: staging {len(todo)} road labels to {stage_dir}")
+        parallel_copy([(label_dir / f"{f:010d}.npz", stage_dir / f"{f:010d}.npz") for f in todo], threads, log, every=500)
+        label_dir = stage_dir
     grid, t0 = BEVGrid(), time.time()
     log(f"{seq.sequence}: building {len(todo)} BEV records in {rec_dir}")
     for k, f in enumerate(todo, start=1):
@@ -139,6 +147,8 @@ def main(argv=None):
     log(f"config {args.config} (seed {seed}): {json.dumps({k: cfg.get(k) for k in ('model', 'objects', 'loss', 'train')})}")
     if res.uses_objects and args.objects is None:
         sys.exit(f"the config uses objects {res.switches}: pass --objects (where the MTrans object files are)")
+    seed_everything(seed)               # the initial weights follow the seed too
+    model = Student(res.model)          # first: the backbone download fails in seconds, not after staging and records
 
     split = json.loads(args.split.read_text())
     if args.dataset_map:
@@ -181,7 +191,8 @@ def main(argv=None):
             staged = stage_drive(keep, needed, args.stage_dir / seq.sequence, args.threads, log)
             seq = Kitti360Sequence(sequence=seq.sequence, components=staged)
         rec_dir = args.records / seq.sequence
-        ensure_records(seq, needed, label_dir, rec_dir, res, objects, obj_src, log)
+        ensure_records(seq, needed, label_dir, rec_dir, res, objects, obj_src, log,
+                       args.stage_dir / "road_labels" / seq.sequence if args.stage_dir else None, args.threads)
         plane = res.inputs.ground.plane
         model_objects = objects if res.model.objects else None
         for part, sets in (("train", train_sets), ("val", val_sets)):
@@ -201,7 +212,6 @@ def main(argv=None):
     run = {"config": cfg, "seed": seed, "frames": frames_info, "split": split.get("name"),
            "road_labels": str(args.road_labels), "records": str(args.records), "object_files": object_files}
     write_manifest(args.out / "manifest.json", kind="student_run", **run)
-    model = Student(res.model)
     result = train(model, train_set, val_set, res.train, res.loss, args.out, args.device, seed, args.smoke, run, log)
     write_manifest(args.out / "manifest.json", kind="student_run", result=result, **run)
     log(f"result: {result}")
