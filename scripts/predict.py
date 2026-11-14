@@ -13,6 +13,9 @@ Frames: the drive's stored usable frames, optionally within --frames A-B, every 
 Writes <out>/maps/<frame>.npz (float16 p_road, p_occ, p_unk; bool d_free = p_road >= t, p_occ < t, p_unk < t, as in
 the evaluation), <out>/frames/<frame>.png (the camera image with the predicted free road and occupancy drawn at
 ground level, and the BEV map), <out>/demo.gif (and demo.mp4 when ffmpeg is installed) with --video, manifest.json.
+With --lidar-view also <out>/lidar/<frame>.png: the scan points the model saw (after any perturbation), coloured by
+their cell's prediction, from a virtual camera behind and above the car and from the top; demo_lidar.gif/.mp4 with
+--video.
 """
 import argparse
 import dataclasses
@@ -26,6 +29,7 @@ import numpy as np
 import torch
 from matplotlib.figure import Figure
 from PIL import Image
+from scipy.ndimage import distance_transform_edt
 
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.locate import describe_prepared, find_object_file, prepared_drive
@@ -33,6 +37,7 @@ from ocgf.datasets.objects import read_object_file
 from ocgf.datasets.student_sample import IMAGE_H, IMAGE_W
 from ocgf.evaluation.perturb import parse_spec
 from ocgf.geometry.bev_grid import BEVGrid
+from ocgf.geometry.ground import plane_z
 from ocgf.models.student import HEADS, Student
 from ocgf.training.data import ScanFrames, collate, to_device
 from ocgf.training.experiment import resolve
@@ -40,6 +45,9 @@ from ocgf.training.train import load_trainable_state
 from ocgf.utils.provenance import write_manifest
 
 FREE, OCCUPIED, UNKNOWN, OTHER = (0.18, 0.75, 0.30), (0.88, 0.20, 0.20), (0.22, 0.22, 0.25), (0.62, 0.62, 0.62)
+# the LiDAR view's virtual camera (LiDAR frame, m): 12 m behind and 15 m above the LiDAR, looking at the road 14 m ahead
+CHASE_EYE, CHASE_TARGET, CHASE_FOCAL, CHASE_SIZE = (-12.0, 0.0, 15.0), (14.0, 0.0, -1.73), 700.0, (1600, 720)
+GROUND_M = 0.3                                   # points this close to z_g are ground (as the occluder floor of 0.3 m)
 
 
 def d_free(probs: dict, t: float = 0.5) -> np.ndarray:
@@ -95,7 +103,120 @@ def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int
     fig.savefig(path, dpi=80)
 
 
-def write_video(frames_dir: Path, out: Path, fps: int, width: int = 1100) -> list[str]:
+def batch_points(batch: dict, i: int, grid: BEVGrid):
+    """(xyz [N, 3], height above z_g [N], flat cell index [N]) of sample i's scan points inside the grid, recovered
+    from the model's point features (x/x_max, y/y_extent, z, intensity, height above z_g, ...)."""
+    n_cells = grid.shape[0] * grid.shape[1]
+    cell = batch["pt_cell"].numpy()
+    sel = cell // n_cells == i
+    f = batch["pt_feats"].numpy()[sel].astype(np.float64)
+    xyz = np.column_stack([f[:, 0] * grid.x_max, f[:, 1] * max(abs(grid.y_min), grid.y_max), f[:, 2]])
+    return xyz, f[:, 4], cell[sel] - i * n_cells
+
+
+def cell_ground(xyz, height, cell, grid: BEVGrid, plane) -> np.ndarray:
+    """[nx, ny] ground height z_g: exact in cells with points (z - height), the nearest such cell elsewhere."""
+    n = np.bincount(cell, minlength=grid.shape[0] * grid.shape[1]).reshape(grid.shape)
+    if not n.any():
+        return plane_z(plane, *grid.center_grid())
+    z_g = np.zeros(grid.shape)
+    z_g.flat[cell] = xyz[:, 2] - height
+    _, (ix, iy) = distance_transform_edt(n == 0, return_indices=True)
+    return z_g[ix, iy]
+
+
+def chase_view(points, eye=CHASE_EYE, target=CHASE_TARGET, focal=CHASE_FOCAL, size=CHASE_SIZE):
+    """(u, v, depth) of points [N, 3] (LiDAR frame) in the virtual camera behind the car; depth <= 0 is behind it."""
+    eye = np.asarray(eye, np.float64)
+    fwd = np.asarray(target, np.float64) - eye
+    fwd /= np.linalg.norm(fwd)
+    right = np.cross(fwd, [0.0, 0.0, 1.0])
+    right /= np.linalg.norm(right)
+    down = np.cross(fwd, right)
+    rel = np.asarray(points, np.float64) - eye
+    depth = rel @ fwd
+    d = np.where(depth > 0.1, depth, np.nan)
+    return size[0] / 2 + focal * (rel @ right) / d, size[1] / 2 + focal * (rel @ down) / d, depth
+
+
+def point_colours(probs: dict, cell, height, t: float = 0.5) -> np.ndarray:
+    """[N, 3] colours of scan points by their cell's prediction: ground points of free cells green, points of occupied
+    cells red, of unknown cells dark grey, the rest (above free road, or in cells seen but not free) light grey."""
+    flat = {k: v.reshape(-1)[cell] for k, v in probs.items()}
+    colours = np.empty((len(cell), 3))
+    colours[:] = OTHER
+    colours[flat["unk"] >= t] = UNKNOWN
+    colours[(flat["occ"] >= t) & (flat["unk"] < t)] = OCCUPIED
+    colours[d_free(flat, t) & (height < GROUND_M)] = FREE
+    return colours
+
+
+def scatter_by_size(ax, u, v, side, colour, **kw):
+    """Markers of per-point size (side, in points) rounded to half octaves, one scatter per size, small (far) first:
+    markers of one size and colour take matplotlib's fast path, per-point sizes or colours the slow one."""
+    level = np.round(2 * np.log2(side)) / 2
+    for lv in np.unique(level):
+        m = level == lv
+        ax.scatter(u[m], v[m], s=(2.0 ** lv) ** 2, c=[colour], linewidths=0, **kw)
+
+
+def draw_lidar_frame(path, title, probs, xyz, height, cell, grid: BEVGrid, plane, t: float = 0.5,
+                     max_points: int = 80000):
+    """The LiDAR view: predicted free-road and occupied cells drawn on the ground surface and the scan points coloured
+    by their cell's prediction, from the virtual camera behind the car (left) and from the top (right)."""
+    if len(xyz) > max_points:                                  # an even thinning, for drawing speed only
+        keep = np.linspace(0, len(xyz) - 1, max_points).astype(np.int64)
+        xyz, height, cell = xyz[keep], height[keep], cell[keep]
+    colours = point_colours(probs, cell, height, t)
+    w, h = CHASE_SIZE
+    fig = Figure(figsize=(16, 5.6))
+    ax = fig.add_axes([0.005, 0.02, 0.70, 0.9])
+    scale = 0.70 * 16 * 72 / w                                 # points per virtual-camera pixel in this figure
+    ax.set_facecolor((0.97, 0.97, 0.98))
+    xs, ys = grid.center_grid()
+    z_g = cell_ground(xyz, height, cell, grid, plane)
+    free, occ = d_free(probs, t), (probs["occ"] >= t) & (probs["unk"] < t)
+    for mask, colour in ((free, FREE), (occ, OCCUPIED)):
+        u, v, depth = chase_view(np.column_stack([xs[mask], ys[mask], z_g[mask]]))
+        side = CHASE_FOCAL * grid.res / np.maximum(depth, 1.0) * scale
+        scatter_by_size(ax, u, v, np.clip(side, 0.5, 30.0), colour, marker="s", alpha=0.30)
+    for x in (10, 20, 30, 40, 50):                             # range lines across the grid, on the calibrated plane
+        u, v, _ = chase_view([[x, y, plane_z(plane, x, y)] for y in (grid.y_max, grid.y_min)])
+        ax.plot(u, v, color=(0.55, 0.55, 0.6), lw=0.6, alpha=0.6)
+        ax.text(max(u[0], 30.0), v[0], f"{x} m", fontsize=7, color=(0.3, 0.3, 0.35), ha="right", va="center",
+                zorder=5, bbox=dict(facecolor=(0.97, 0.97, 0.98), edgecolor="none", alpha=0.85, pad=1.0))
+    ego = [[x, y, plane_z(plane, x, y)] for x, y in ((2.0, 0.9), (2.0, -0.9), (-2.5, -0.9), (-2.5, 0.9))]
+    u, v, _ = chase_view(ego)                                  # the ego car's footprint, for orientation only
+    ax.fill(u, v, facecolor=(0.35, 0.35, 0.42), edgecolor=(0.15, 0.15, 0.2), alpha=0.6, lw=0.8)
+    u, v, depth = chase_view(xyz)
+    side = np.clip(14.0 / np.maximum(depth, 1.0), 0.15, 1.5)
+    for colour in (OTHER, UNKNOWN, OCCUPIED, FREE):
+        m = np.all(colours == colour, axis=1)
+        scatter_by_size(ax, u[m], v[m], side[m], colour, marker="o")
+    ax.set_xlim(0, w)
+    ax.set_ylim(h, 0)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    ax.set_title(title, fontsize=10, loc="left")
+    bx = fig.add_axes([0.73, 0.1, 0.26, 0.82])
+    bx.imshow(BEVGrid.to_display(bev_classes(probs, t).transpose(2, 0, 1)).transpose(1, 2, 0), alpha=0.45,
+              extent=(grid.y_max, grid.y_min, grid.x_min, grid.x_max), interpolation="nearest")
+    for colour in (OTHER, UNKNOWN, OCCUPIED, FREE):
+        m = np.all(colours == colour, axis=1)
+        bx.scatter(xyz[m, 1], xyz[m, 0], s=0.15, c=[colour], marker=".", linewidths=0)
+    bx.plot([0], [0.6], marker="^", ms=9, color="white", mec="black")              # the ego car, facing up
+    bx.set_xlim(grid.y_max, grid.y_min)
+    bx.set_ylim(grid.x_min, grid.x_max)
+    bx.set_title("scan points on the prediction: free road green, occupied red,\nunknown dark, other light grey",
+                 fontsize=8)
+    bx.tick_params(labelsize=7)
+    bx.set_xlabel("y (m, left)", fontsize=7)
+    bx.set_ylabel("x (m, ahead)", fontsize=7)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=80)
+
+
+def write_video(frames_dir: Path, out: Path, fps: int, width: int = 1100, name: str = "demo") -> list[str]:
     pngs = sorted(frames_dir.glob("*.png"))
     if not pngs:
         return []
@@ -104,14 +225,14 @@ def write_video(frames_dir: Path, out: Path, fps: int, width: int = 1100) -> lis
         im = Image.open(p).convert("RGB")
         imgs.append(im.resize((width, round(im.height * width / im.width))))
     made = []
-    gif = out / "demo.gif"
+    gif = out / f"{name}.gif"
     imgs[0].save(gif, save_all=True, append_images=imgs[1:], duration=int(1000 / fps), loop=0, optimize=True)
     made.append(str(gif))
     if shutil.which("ffmpeg"):                       # a file list works everywhere (glob patterns do not on Windows)
-        listing = out / "frames.txt"
+        listing = out / f"{name}_frames.txt"
         listing.write_text("".join(f"file '{p.resolve().as_posix()}'\nduration {1 / fps:.4f}\n" for p in pngs)
                            + f"file '{pngs[-1].resolve().as_posix()}'\n")
-        mp4 = out / "demo.mp4"
+        mp4 = out / f"{name}.mp4"
         cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(listing),
                "-vf", f"fps={fps},scale=trunc(iw/2)*2:trunc(ih/2)*2", "-pix_fmt", "yuv420p", str(mp4)]
         if subprocess.run(cmd).returncode == 0:
@@ -134,6 +255,8 @@ def main(argv=None):
     p.add_argument("--perturb", default="", help="a test-time perturbation for the demo, e.g. rings=4")
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--video", action="store_true", help="also write demo.gif (and demo.mp4 with ffmpeg)")
+    p.add_argument("--lidar-view", action="store_true",
+                   help="also draw the scan points coloured by the prediction (<out>/lidar/, demo_lidar.gif)")
     p.add_argument("--fps", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--workers", type=int, default=4)
@@ -196,14 +319,19 @@ def main(argv=None):
                 free = d_free(p_i)
                 np.savez_compressed(args.out / "maps" / f"{f:010d}.npz", d_free=free,
                                     **{f"p_{k}": v.astype(np.float16) for k, v in p_i.items()})
-                draw_frame(args.out / "frames" / f"{f:010d}.png", f"{seq.fid(f)} · {model_cfg.mode}"
-                           + (f" · {args.perturb}" if args.perturb else ""), seq.image(f), p_i,
+                title = f"{seq.fid(f)} · {model_cfg.mode}" + (f" · {args.perturb}" if args.perturb else "")
+                draw_frame(args.out / "frames" / f"{f:010d}.png", title, seq.image(f), p_i,
                            batch["grid_uv"][i].numpy(), grid, crop_left)
+                if args.lidar_view:
+                    draw_lidar_frame(args.out / "lidar" / f"{f:010d}.png", title + " · LiDAR view", p_i,
+                                     *batch_points(batch, i, grid), grid, res.inputs.ground.plane)
                 shares.append(float(free.mean()))
             done = len(shares)
             if done % 50 < args.batch_size or done == len(frames):
                 print(f"  {done}/{len(frames)} frames, {(time.time() - t0) / done:.2f} s per frame", flush=True)
     videos = write_video(args.out / "frames", args.out, args.fps) if args.video else []
+    if args.video and args.lidar_view:
+        videos += write_video(args.out / "lidar", args.out, args.fps, name="demo_lidar")
     write_manifest(args.out / "manifest.json", kind="student_predictions", run=str(args.run), mode=model_cfg.mode,
                    checkpoint_epoch=int(ckpt["epoch"]), sequence=seq.sequence, frames=[frames[0], frames[-1], len(frames)],
                    every=args.every, perturbation=args.perturb, mean_free_share=round(float(np.mean(shares)), 4),

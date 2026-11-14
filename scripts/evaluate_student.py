@@ -159,7 +159,8 @@ def main(argv=None):
         if needs_objects:
             path = find_object_file(args.objects, seq.sequence, res.object_source)
             if path is None:
-                raise SystemExit(f"no {res.object_source} object file for {seq.sequence} under {args.objects}")
+                raise SystemExit(f"no {res.object_source} object file for {seq.sequence} under {args.objects}: attach "
+                                 f"notebook 04's output (ocgf-mtrans-objects-v1)")
             objects, object_files[seq.sequence] = read_object_file(path, res.objects.min_score), str(path)
         if args.stage_dir:
             keep = {k: v for k, v in seq.paths.items() if k != "semantics2d"}
