@@ -1,9 +1,15 @@
-"""Run a trained student on any frames of a prepared drive, without ground truth: D_free maps, overlays and a video.
+"""Run a trained student on any frames of a drive, without ground truth: D_free maps, overlays and a video.
 
     python scripts/predict.py --run /kaggle/input/ocgf-runs-e0-s0/dev_e0_concat_s0 --input-root /kaggle/input \
         --sequence 2013_05_28_drive_0000_sync --frames 10354-10653 --out /kaggle/working/demo --video
     python scripts/predict.py --run runs/dev_e0_concat --dataset-map data/kitti360_dev/dev_sample/dataset_map.yaml \
         --out data/demo --backbone stub --workers 0 --video
+    python scripts/predict.py --run /kaggle/input/ocgf-runs-e0-s0/dev_e0_concat_s0 --kitti-raw /kaggle/input \
+        --sequence 2011_10_03_drive_0042_sync --frames 0-299 --out /kaggle/working/demo --video
+
+Drives: a prepared KITTI-360 drive (--input-root or --dataset-map), or a KITTI raw drive read in place (--kitti-raw:
+the drive folder, or a folder to search for --sequence; camera image_02; ocgf.datasets.kitti_raw). KITTI raw drives
+have no MTrans detections yet, so they take runs without objects.
 
 The model sees only what it sees at inference: the image, the scan, the calibration (and, for object runs, the drive's
 MTrans detections from --objects). Nothing is read from the ground truth, so any drive and any frame works.
@@ -32,7 +38,8 @@ from PIL import Image
 from scipy.ndimage import distance_transform_edt
 
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
-from ocgf.datasets.locate import describe_prepared, find_object_file, prepared_drive
+from ocgf.datasets.kitti_raw import KittiRawSequence
+from ocgf.datasets.locate import describe_prepared, find_kitti_raw, find_object_file, prepared_drive
 from ocgf.datasets.objects import read_object_file
 from ocgf.datasets.student_sample import IMAGE_H, IMAGE_W
 from ocgf.evaluation.perturb import parse_spec
@@ -72,7 +79,8 @@ def image_points(grid_uv: np.ndarray, crop_left: int):
     return np.where(outside, np.nan, u), np.where(outside, np.nan, v)
 
 
-def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int, t: float = 0.5):
+def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int, t: float = 0.5,
+               focal_px: float = 552.0):
     fig = Figure(figsize=(16, 4.6))
     ax = fig.add_axes([0.005, 0.02, 0.76, 0.9])
     scale = 0.76 * 16 * 72 / image.shape[1]                 # points per image pixel in this figure
@@ -81,7 +89,6 @@ def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int
     xs, ys = grid.center_grid()
     dist = np.hypot(xs, ys)
     free, occ = d_free(probs, t), (probs["occ"] >= t) & (probs["unk"] < t)
-    focal_px = 552.0                                         # about KITTI-360's focal length, for marker sizes only
     for mask, colour in ((free, FREE), (occ, OCCUPIED)):
         sel = mask & np.isfinite(u)
         side = focal_px * grid.res / np.maximum(dist[sel], 1.0) * scale   # a cell's projected width, in points
@@ -247,6 +254,7 @@ def main(argv=None):
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--dataset-map", type=Path)
     src.add_argument("--input-root", type=Path)
+    src.add_argument("--kitti-raw", type=Path, help="a KITTI raw drive folder, or a folder to search for --sequence")
     p.add_argument("--sequence")
     p.add_argument("--frames", help="A-B: only frames in this range")
     p.add_argument("--every", type=int, default=1, help="take every n-th stored frame")
@@ -274,7 +282,14 @@ def main(argv=None):
     load_trainable_state(model, ckpt["model"])
     device = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
     model.to(device).eval()
-    if args.dataset_map:
+    if args.kitti_raw:
+        drive = find_kitti_raw(args.kitti_raw, args.sequence)
+        if drive is None:
+            raise SystemExit(f"no KITTI raw drive {args.sequence or ''} under {args.kitti_raw} "
+                             "(a drive folder holds velodyne_points/)")
+        seq = KittiRawSequence(drive)
+        print(f"KITTI raw drive {drive}: camera image_02, calibration from {seq.paths['calibration']}", flush=True)
+    elif args.dataset_map:
         seq = Kitti360Sequence(args.dataset_map)
     else:
         seq = Kitti360Sequence(sequence=args.sequence, components=prepared_drive(args.input_root, args.sequence))
@@ -286,16 +301,23 @@ def main(argv=None):
         frames = frames[(frames >= lo) & (frames <= hi)]
     frames = [int(f) for f in frames[:: args.every][: args.max_frames]]
     if not frames:
-        raise SystemExit("no stored usable frames in that range")
+        raise SystemExit("no stored usable frames in that range" + (
+            f" (a KITTI raw frame needs {seq.paths['images']}/<frame>.png and {seq.paths['scans']}/<frame>.bin)"
+            if isinstance(seq, KittiRawSequence) else ""))
     objects = None
     if res.model.objects or res.inputs.box_occluders:
+        if isinstance(seq, KittiRawSequence):
+            raise SystemExit("this run uses MTrans objects, which KITTI raw drives do not have yet: take a run without "
+                             "objects (e.g. an E0 run)")
         if args.objects is None:
             raise SystemExit("this run uses MTrans objects: pass --objects")
         path = find_object_file(args.objects, seq.sequence, res.object_source)
         if path is None:
             raise SystemExit(f"no {res.object_source} object file for {seq.sequence} under {args.objects}")
         objects = read_object_file(path, res.objects.min_score)
-    if args.stage_dir:
+    if args.stage_dir and isinstance(seq, KittiRawSequence):
+        seq = seq.staged(frames, args.stage_dir, args.threads)
+    elif args.stage_dir:
         keep = {k: v for k, v in seq.paths.items() if k != "semantics2d"}
         seq = Kitti360Sequence(sequence=seq.sequence, components=stage_drive(keep, frames, args.stage_dir / seq.sequence,
                                                                               args.threads))
@@ -321,7 +343,7 @@ def main(argv=None):
                                     **{f"p_{k}": v.astype(np.float16) for k, v in p_i.items()})
                 title = f"{seq.fid(f)} · {model_cfg.mode}" + (f" · {args.perturb}" if args.perturb else "")
                 draw_frame(args.out / "frames" / f"{f:010d}.png", title, seq.image(f), p_i,
-                           batch["grid_uv"][i].numpy(), grid, crop_left)
+                           batch["grid_uv"][i].numpy(), grid, crop_left, focal_px=float(seq.camera.K[0, 0]))
                 if args.lidar_view:
                     draw_lidar_frame(args.out / "lidar" / f"{f:010d}.png", title + " · LiDAR view", p_i,
                                      *batch_points(batch, i, grid), grid, res.inputs.ground.plane)
@@ -333,7 +355,8 @@ def main(argv=None):
     if args.video and args.lidar_view:
         videos += write_video(args.out / "lidar", args.out, args.fps, name="demo_lidar")
     write_manifest(args.out / "manifest.json", kind="student_predictions", run=str(args.run), mode=model_cfg.mode,
-                   checkpoint_epoch=int(ckpt["epoch"]), sequence=seq.sequence, frames=[frames[0], frames[-1], len(frames)],
+                   checkpoint_epoch=int(ckpt["epoch"]), dataset=seq.fid(frames[0]).split("/")[0],
+                   sequence=seq.sequence, frames=[frames[0], frames[-1], len(frames)],
                    every=args.every, perturbation=args.perturb, mean_free_share=round(float(np.mean(shares)), 4),
                    videos=videos, note="no ground truth used")
     print(f"done: {len(frames)} frames -> {args.out}; mean share of the grid called free {np.mean(shares):.3f}"

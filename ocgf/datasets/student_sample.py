@@ -3,14 +3,15 @@
 Image: the rectified left image, centre-cropped to IMAGE_W and padded with black rows at the bottom to IMAGE_H.
 1400 x 392 is a multiple of both the ViT's 14-px patches (100 x 28 tokens) and the camera stem's stride 8 (175 x 49),
 so both feature maps cover exactly the same pixels; the intrinsics follow the crop. KITTI-360: 4 px off each side,
-16 rows of padding.
+16 rows of padding. A narrower image (KITTI raw, 1241 px) is padded with black columns on both sides instead.
 
 Cell projections ("grid_uv"): every BEV cell's ground point in that image, as grid_sample coordinates in [-1, 1]
 (align_corners=False: x = 2 (u + 0.5) / W - 1). The feature maps span the whole padded image, so the same
 coordinates serve the tokens and the stride-8 map. Two versions:
   grid_uv       at the ground surface z_g estimated from the current scan (the main, ground-guided lifting)
   grid_uv_flat  at the calibrated plane: flat-plane IPM, the camera-only baseline E0a (no LiDAR) and ablation A2
-Cells whose ground point falls outside the real image rows (or behind the camera) get -2: outside, sampled as zero.
+Cells whose ground point falls outside the real image rows and columns (or behind the camera) get -2: outside, sampled
+as zero.
 
 Reliability ("Q_geo" [6, nx, ny], "valid_L" [nx, ny]): the geometric reliability channels of the plan's Q, from the
 same scan: log(1 + points in the cell), range / 50 m, ground reliability r_g, ground returns M_L, camera shadow, camera
@@ -57,11 +58,26 @@ def prepare_image(image: np.ndarray, camera, width: int = IMAGE_W, height: int =
     return out, camera.crop(left, 0, width, height), rows
 
 
-def cell_projection(camera, z: np.ndarray, grid: BEVGrid, real_rows: int):
+def real_columns(image_width: int, width: int = IMAGE_W) -> tuple[int, int]:
+    """[first, end) columns of the prepared image that hold the original image; the rest is padding (prepare_image)."""
+    first = max(-((image_width - width) // 2), 0)              # as prepare_image places it
+    return first, min(first + image_width, width)
+
+
+def in_real_image(uv: np.ndarray, real_rows: int, real_cols: tuple[int, int] | None = None) -> np.ndarray:
+    """Pixels inside the real image: not in the padding rows at the bottom or the padding columns at the sides."""
+    u, v = np.nan_to_num(uv[:, 0], nan=-np.inf), np.nan_to_num(uv[:, 1], nan=np.inf)
+    ok = v < real_rows - 0.5
+    if real_cols is not None:
+        ok &= (u >= real_cols[0] - 0.5) & (u < real_cols[1] - 0.5)
+    return ok
+
+
+def cell_projection(camera, z: np.ndarray, grid: BEVGrid, real_rows: int, real_cols: tuple[int, int] | None = None):
     """(grid_uv [nx, ny, 2] float32 in grid_sample coordinates, OUTSIDE where invalid; valid [nx, ny] bool)."""
     xs, ys = grid.center_grid()
     uv, _, ok = project(np.column_stack([xs.ravel(), ys.ravel(), np.asarray(z, np.float64).ravel()]), camera)
-    ok &= np.nan_to_num(uv[:, 1], nan=np.inf) < real_rows - 0.5          # not in the padding rows
+    ok &= in_real_image(uv, real_rows, real_cols)                         # not in the padding rows or columns
     g = np.full((len(uv), 2), OUTSIDE, np.float32)
     g[ok, 0] = 2 * (uv[ok, 0] + 0.5) / camera.width - 1
     g[ok, 1] = 2 * (uv[ok, 1] + 0.5) / camera.height - 1
@@ -85,10 +101,10 @@ def point_features(points, z_g: np.ndarray, grid: BEVGrid):
     return f.astype(np.float32), cell.astype(np.int64)
 
 
-def point_projection(points, camera, real_rows: int) -> np.ndarray:
+def point_projection(points, camera, real_rows: int, real_cols: tuple[int, int] | None = None) -> np.ndarray:
     """[N, 2] float32 grid_sample coordinates of the points in the image (OUTSIDE where not seen)."""
     uv, _, ok = project(np.asarray(points, np.float64)[:, :3], camera)
-    ok &= np.nan_to_num(uv[:, 1], nan=np.inf) < real_rows - 0.5
+    ok &= in_real_image(uv, real_rows, real_cols)
     g = np.full((len(uv), 2), OUTSIDE, np.float32)
     g[ok, 0] = 2 * (uv[ok, 0] + 0.5) / camera.width - 1
     g[ok, 1] = 2 * (uv[ok, 1] + 0.5) / camera.height - 1
@@ -119,12 +135,13 @@ def build_sample(image: np.ndarray, points, camera, record: dict, grid: BEVGrid 
     """The student's sample for one frame. record: ocgf.training.targets.load_record() of the same frame (BEV inputs
     and, for training frames, targets); objects: its FrameObjects, for models with object channels."""
     img, cam, rows = prepare_image(image, camera)
-    grid_uv, in_view = cell_projection(cam, record["z_g"], grid, rows)
+    cols = real_columns(image.shape[1])
+    grid_uv, in_view = cell_projection(cam, record["z_g"], grid, rows, cols)
     xs, ys = grid.center_grid()
-    grid_uv_flat, fov_flat = cell_projection(cam, plane_z(plane, xs, ys), grid, rows)
+    grid_uv_flat, fov_flat = cell_projection(cam, plane_z(plane, xs, ys), grid, rows, cols)
     feats, cell = point_features(points, record["z_g"], grid)
     pts = np.asarray(points, np.float64)
-    pt_uv = point_projection(pts[grid.inside(pts[:, 0], pts[:, 1])], cam, rows)
+    pt_uv = point_projection(pts[grid.inside(pts[:, 0], pts[:, 1])], cam, rows, cols)
     m_c = record["M_C"] & in_view
     q_geo, valid_l = reliability(record, grid, m_c)
     sample = {"image": img, "grid_uv": grid_uv, "M_C": m_c, "grid_uv_flat": grid_uv_flat, "fov_flat": fov_flat,

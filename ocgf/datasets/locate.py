@@ -4,6 +4,7 @@
 - A prepared KITTI-360 drive: the output of data-prep notebook 01 (scans/<seq>, frame_index/<seq>.csv, image shards for
   every drive but 0000) combined with the raw inputs it still needs (calibration, poses, starter images for drive 0000,
   boxes, semantics), rediscovered here because mount paths may differ from the run that prepared it.
+- A KITTI raw drive (<date>/<drive>_sync with image_0c/, velodyne_points/), read in place for demos.
 """
 from __future__ import annotations
 
@@ -125,6 +126,24 @@ def find_outputs(root, sequence: str, key: str, value: str) -> list[Path]:
                 pass
             dirnames[:] = []
     return found
+
+
+KITTI_RAW_FOLDERS = ("image_00", "image_01", "image_02", "image_03", "velodyne_points", "oxts")
+
+
+def find_kitti_raw(root, sequence: str | None = None) -> Path | None:
+    """A KITTI raw drive folder (it holds velodyne_points/), e.g. 2011_10_03_drive_0042_sync: root itself when it is
+    one, else the first folder named `sequence` under root. The walk never enters a drive's per-frame folders."""
+    root = Path(root)
+    if (root / "velodyne_points").is_dir() and sequence in (None, root.name):
+        return root
+    if sequence is None:
+        return None
+    for here, dirnames, _ in _pruned_walk(root):
+        if sequence in dirnames and (here / sequence / "velodyne_points").is_dir():
+            return here / sequence
+        dirnames[:] = [d for d in dirnames if d not in KITTI_RAW_FOLDERS]
+    return None
 
 
 def find_runs(root, name: str) -> list[Path]:

@@ -1,10 +1,11 @@
-"""Calibration for KITTI-360 and KITTI Object, reduced to one camera model.
+"""Calibration for KITTI-360, KITTI Object and KITTI raw, reduced to one camera model.
 
 Every camera is described by intrinsics K and a rigid transform T_cam_lidar into its rectified camera frame
 (x right, y down, z forward), so that a LiDAR point p projects as  u ~ K · (T_cam_lidar · [p, 1])[:3].
 
 - KITTI-360 (camera 00): T_cam_lidar = R_rect_00 · inv(cam_to_velo). The road-autolabeling repo omits R_rect_00.
 - KITTI Object (camera 2): T_cam_lidar = R0_rect · Tr_velo_to_cam, with P2's 4th column folded in as a translation.
+- KITTI raw (camera 2): the same with R_rect_00, P_rect_02 and calib_velo_to_cam's [R | T] (KITTI Object's source).
 """
 from __future__ import annotations
 
@@ -107,3 +108,18 @@ def kitti_object_camera(calib_file, width: int, height: int) -> CameraCalib:
     T_cam_velo = rigid_from_3x4(calib["Tr_velo_to_cam"])
     T_cam_lidar = rigid(np.eye(3), t) @ rigid(R0, np.zeros(3)) @ T_cam_velo
     return CameraCalib(K, T_cam_lidar, int(width), int(height))
+
+
+def kitti_raw_camera(calib_dir, cam: int = 2) -> CameraCalib:
+    """Rectified camera `cam` (2: the left colour camera, image_02) of a KITTI raw drive, from calib_cam_to_cam.txt and
+    calib_velo_to_cam.txt: u ~ P_rect_0c · R_rect_00 · [R | T] · p, as in the raw devkit (R_rect_00 for every
+    camera)."""
+    calib_dir = Path(calib_dir)
+    cam_to_cam = read_calib_file(calib_dir / "calib_cam_to_cam.txt")
+    velo_to_cam = read_calib_file(calib_dir / "calib_velo_to_cam.txt")
+    K, t = split_projection(cam_to_cam[f"P_rect_{cam:02d}"])
+    R_rect = cam_to_cam["R_rect_00"].reshape(3, 3)
+    width, height = (int(round(v)) for v in cam_to_cam[f"S_rect_{cam:02d}"])
+    T_cam_velo = rigid(velo_to_cam["R"].reshape(3, 3), velo_to_cam["T"])           # Velodyne -> unrectified camera 0
+    T_cam_lidar = rigid(np.eye(3), t) @ rigid(R_rect, np.zeros(3)) @ T_cam_velo
+    return CameraCalib(K, T_cam_lidar, width, height)
