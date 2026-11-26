@@ -1,0 +1,196 @@
+"""Lane teacher: road-marking and ego-lane targets for the training frames of a prepared KITTI-360 drive, or for a
+KITTI raw drive read in place with OXTS poses (branch lanes/v1; see ocgf/teachers/lane/).
+
+    python scripts/run_lane_teacher.py --dataset-map data/kitti360_dev/dev_sample/dataset_map.yaml \
+        --out data/lane_labels --all-frames --qa 6
+    python scripts/run_lane_teacher.py --input-root /kaggle/input --sequence 2013_05_28_drive_0002_sync \
+        --out /kaggle/working/lane_labels --stage-dir /kaggle/temp/stage --qa 12
+    python scripts/run_lane_teacher.py --kitti-raw /kaggle/input --sequence 2011_10_03_drive_0042_sync \
+        --out /kaggle/working/lane_labels --stage-dir /kaggle/temp/stage --qa 12
+
+Frames: usable frames sampled every 5 m (--all-frames: every stored usable frame; --frames A-B: a range), in driving
+order. Each frame accumulates the road-surface returns of the scans within window_back / window_ahead metres of travel
+(staged first with --stage-dir). A KITTI raw drive has no frame index: its usable frames have an image, a scan and an
+OXTS pose, and the 5 m sampling follows the poses. Writes <out>/<sequence>/<frame>.npz, frames.jsonl, manifest.json
+and qa/<frame>.png. Neither dataset has lane ground truth here: the QA images are the check, and nothing is tuned on
+any labels.
+"""
+import argparse
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+from matplotlib.figure import Figure
+
+from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
+from ocgf.datasets.kitti_raw import KittiRawSequence
+from ocgf.datasets.locate import describe_prepared, find_kitti_raw, prepared_drive
+from ocgf.geometry.bev_grid import BEVGrid
+from ocgf.geometry.ground import ground_surface
+from ocgf.geometry.projection import project
+from ocgf.teachers.lane.config import LaneConfig
+from ocgf.teachers.lane.label import LANE_GRID, LaneTeacher, frame_stats, save_result
+from ocgf.utils.provenance import write_manifest
+
+REPO = Path(__file__).resolve().parents[1]
+PAINT, EGO, PATH = (1.0, 0.85, 0.0), (0.0, 0.8, 1.0), (1.0, 0.2, 0.8)
+EDGE_COLOURS = {1: EGO, 2: (0.3, 1.0, 0.3), 3: (1.0, 0.25, 0.25)}    # ego_lane.py boundary kinds: paint, kerb, obstacle
+
+
+def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGrid):
+    """Top left: accumulated road-surface contrast (5 cm) with paint (yellow), the path (magenta) and the ego-lane
+    boundaries by kind. Top right: the lane target and the ego lane. Bottom: both drawn on the camera image."""
+    fig = Figure(figsize=(16, 10))
+    ext = (fine.y_max, fine.y_min, fine.x_min, fine.x_max)
+    ax = fig.add_axes([0.03, 0.42, 0.3, 0.54])
+    ax.imshow(BEVGrid.to_display(np.nan_to_num(result["contrast"], nan=0.0)), extent=ext, cmap="gray", vmin=0.5,
+              vmax=2.0, interpolation="nearest")
+    rgba = np.zeros(fine.shape + (4,))
+    rgba[result["uncertain_fine"]] = (1.0, 0.45, 0.0, 0.8)
+    rgba[result["paint_fine"]] = PAINT + (1.0,)
+    ax.imshow(BEVGrid.to_display(rgba.transpose(2, 0, 1)).transpose(1, 2, 0), extent=ext, interpolation="nearest")
+    s = result["slices"]
+    if len(s):
+        ax.plot(s[:, 1], s[:, 0], color=PATH, lw=1)
+        for sign, col in ((1, 3), (-1, 4)):
+            off = sign * s[:, col]
+            for kind, colour in EDGE_COLOURS.items():
+                k = s[:, col + 2] == kind
+                ax.plot(s[k, 1] + np.cos(s[k, 2]) * off[k], s[k, 0] - np.sin(s[k, 2]) * off[k], ".", color=colour,
+                        ms=1.5)
+    ax.axhline(0, color="white", lw=0.5, ls=":")
+    ax.set_title("road-surface contrast, paint (yellow), uncertain (orange), path (magenta);\nego-lane boundary at "
+                 "paint (cyan), kerb (green), obstacle (red)", fontsize=9)
+    ax.set_xlabel("y (m, left)", fontsize=8)
+    ax.set_ylabel("x (m, ahead)", fontsize=8)
+    bx = fig.add_axes([0.37, 0.42, 0.3, 0.54])
+    lane_ext = (LANE_GRID.y_max, LANE_GRID.y_min, LANE_GRID.x_min, LANE_GRID.x_max)
+    bx.set_facecolor((0.2, 0.2, 0.25))
+    bx.imshow(BEVGrid.to_display(np.ma.masked_invalid(result["paint"])), extent=lane_ext, cmap="magma", vmin=0, vmax=1,
+              interpolation="nearest")
+    ego = result["ego_lane"]
+    if np.isfinite(ego).any():
+        gx, gy = grid.center_grid()
+        bx.contour(gy, gx, np.nan_to_num(ego, nan=0.0), levels=[0.5], colors=[EGO], linewidths=1.2)
+    bx.set_title(f"lane target (paint, 0.125 m; grey unknown) and ego lane (cyan)\nstatus {result['status']}, "
+                 f"ego {result['ego_status']}, {result['neighbours']} scans", fontsize=9)
+    bx.set_xlabel("y (m, left)", fontsize=8)
+    cx = fig.add_axes([0.01, 0.02, 0.98, 0.36])
+    cx.imshow(image)
+    for g, values, colour, size in ((LANE_GRID, result["paint"], PAINT, 3), (grid, ego, EGO, 6)):
+        z_g, _ = ground_surface(points, g)
+        xs, ys = g.center_grid()
+        sel = np.nan_to_num(values) > 0.5
+        uv, _, ok = project(np.column_stack([xs[sel], ys[sel], z_g[sel]]), camera)
+        cx.scatter(uv[ok, 0], uv[ok, 1], s=size, c=[colour], marker="s", alpha=0.35 if g is grid else 0.8,
+                   linewidths=0)
+    cx.set_xlim(-0.5, camera.width - 0.5)
+    cx.set_ylim(camera.height - 0.5, -0.5)
+    cx.axis("off")
+    cx.set_title(f"{fid}: paint target > 0.5 (yellow) and ego lane (cyan) at the ground surface", fontsize=9)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=80)
+
+
+def every_metres(frames, teacher: LaneTeacher, step: float) -> list[int]:
+    """Greedy pick along the odometer: the first frame, then each frame at least `step` metres after the last pick."""
+    odo = dict(zip(teacher.frames.tolist(), teacher.odometer.tolist()))
+    out, last = [], -np.inf
+    for f in frames:
+        if odo[f] - last >= step - 1e-6:                  # rounding must not push a pick to the next frame
+            out.append(f)
+            last = odo[f]
+    return out
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--dataset-map", type=Path)
+    src.add_argument("--input-root", type=Path)
+    src.add_argument("--kitti-raw", type=Path, help="a KITTI raw drive folder, or a folder to search for --sequence")
+    p.add_argument("--sequence")
+    p.add_argument("--out", type=Path, required=True)
+    p.add_argument("--config", type=Path, default=REPO / "configs" / "teachers" / "lane_v1.yaml")
+    p.add_argument("--all-frames", action="store_true")
+    p.add_argument("--frames", help="A-B: only frames in this range (e.g. a stretch with lane lines, for QA)")
+    p.add_argument("--max-frames", type=int, help="stop after this many frames (trials)")
+    p.add_argument("--qa", type=int, default=6)
+    p.add_argument("--stage-dir", type=Path, help="copy the scans the frames accumulate here first")
+    p.add_argument("--threads", type=int, default=32)
+    args = p.parse_args(argv)
+
+    import yaml
+    cfg = LaneConfig.from_dict(yaml.safe_load(args.config.read_text()) if args.config.exists() else {})
+    if args.kitti_raw:
+        drive = find_kitti_raw(args.kitti_raw, args.sequence)
+        if drive is None:
+            raise SystemExit(f"no KITTI raw drive {args.sequence or ''} under {args.kitti_raw}")
+        seq = KittiRawSequence(drive)
+        teacher = LaneTeacher(seq, cfg)
+        have = set(teacher.frames.tolist())
+        frames = [int(f) for f in seq.usable_frames() if int(f) in have]
+        if not args.all_frames:
+            frames = every_metres(frames, teacher, 5.0)
+        print(f"KITTI raw drive {drive}: {len(have)} scans with an OXTS pose", flush=True)
+    else:
+        seq = (Kitti360Sequence(args.dataset_map) if args.dataset_map else
+               Kitti360Sequence(sequence=args.sequence, components=prepared_drive(args.input_root, args.sequence)))
+        if args.input_root:
+            print(describe_prepared(args.input_root, args.sequence), flush=True)
+        idx = seq.index
+        sel = idx["usable"] & idx.get("kept", True)
+        if not args.all_frames:
+            sel &= idx["sample_5m"]
+        teacher = LaneTeacher(seq, cfg)
+        have = set(teacher.frames.tolist())
+        frames = [int(f) for f in idx["frame"][sel] if int(f) in have]
+    if args.frames:
+        lo, hi = (int(v) for v in args.frames.split("-"))
+        frames = [f for f in frames if lo <= f <= hi]
+    frames = frames[: args.max_frames]
+    if args.stage_dir and isinstance(seq, KittiRawSequence):
+        seq = seq.staged(sorted({n for f in frames for n in teacher.neighbours(f)}), args.stage_dir, args.threads)
+        teacher = LaneTeacher(seq, cfg)
+    elif args.stage_dir:
+        needed = sorted({n for f in frames for n in teacher.neighbours(f)})
+        keep = {k: v for k, v in seq.paths.items() if k not in ("images", "image_shards", "semantics2d")}
+        staged = stage_drive(keep, needed, args.stage_dir / seq.sequence, args.threads)
+        staged.update({k: v for k, v in seq.paths.items() if k in ("images", "image_shards")})   # QA frames only
+        seq = Kitti360Sequence(sequence=seq.sequence, components=staged)
+        teacher = LaneTeacher(seq, cfg)
+    out = args.out / seq.sequence
+    out.mkdir(parents=True, exist_ok=True)
+    qa = set(np.array(frames)[np.linspace(0, len(frames) - 1, min(args.qa, len(frames))).astype(int)].tolist()) \
+        if frames else set()
+    print(f"{seq.sequence}: {len(frames)} frames -> {out}", flush=True)
+
+    rows, t0 = [], time.time()
+    for k, frame in enumerate(frames, start=1):
+        result = teacher.label_frame(frame)
+        save_result(out / f"{frame:010d}.npz", result)
+        rows.append({"fid": seq.fid(frame), **frame_stats(result)})
+        if frame in qa:
+            draw_qa(out / "qa" / f"{frame:010d}.png", seq.fid(frame), seq.image(frame), seq.points(frame), result,
+                    seq.camera, teacher.grid, BEVGrid(teacher.grid.x_min - cfg.search_margin,
+                                                      teacher.grid.x_max + cfg.search_margin, teacher.grid.y_min,
+                                                      teacher.grid.y_max, cfg.raster_res))
+        if k % 50 == 0 or k == len(frames):
+            print(f"  {k}/{len(frames)} frames, {(time.time() - t0) / k:.2f} s per frame", flush=True)
+
+    (out / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    count = lambda key, value: sum(r[key] == value for r in rows)
+    summary = {"statuses": {s: count("status", s) for s in ("ok", "no_surface")},
+               "ego_statuses": {s: count("ego_status", s) for s in ("ok", "no_path", "no_lines")},
+               "mean_seen": round(float(np.mean([r["seen"] for r in rows])), 4) if rows else None,
+               "mean_paint": round(float(np.mean([r["paint"] for r in rows])), 4) if rows else None,
+               "frames_with_paint": sum(r["paint"] > 0 for r in rows)}
+    write_manifest(out / "manifest.json", teacher="lane", dataset=seq.fid(0).split("/")[0], sequence=seq.sequence,
+                   poses="oxts" if isinstance(seq, KittiRawSequence) else "slam", config=cfg.to_dict(),
+                   frames=len(rows), lane_grid=[LANE_GRID.res, *LANE_GRID.shape], **summary)
+    print("done: " + json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()

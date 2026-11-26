@@ -19,6 +19,8 @@ Frames: the drive's stored usable frames, optionally within --frames A-B, every 
 Writes <out>/maps/<frame>.npz (float16 p_road, p_occ, p_unk; bool d_free = p_road >= t, p_occ < t, p_unk < t, as in
 the evaluation), <out>/frames/<frame>.png (the camera image with the predicted free road and occupancy drawn at
 ground level, and the BEV map), <out>/demo.gif (and demo.mp4 when ffmpeg is installed) with --video, manifest.json.
+A lane model (branch lanes/v1) also writes p_lane (0.125 m), p_ego and c_free (the ego-lane free corridor,
+d_free and p_ego >= t) to the maps, and draws road markings (yellow) and the ego lane (cyan) on the overlay.
 With --lidar-view also <out>/lidar/<frame>.png: the scan points the model saw (after any perturbation), coloured by
 their cell's prediction, from a virtual camera behind and above the car and from the top; demo_lidar.gif/.mp4 with
 --video.
@@ -52,6 +54,8 @@ from ocgf.training.train import load_trainable_state
 from ocgf.utils.provenance import write_manifest
 
 FREE, OCCUPIED, UNKNOWN, OTHER = (0.18, 0.75, 0.30), (0.88, 0.20, 0.20), (0.22, 0.22, 0.25), (0.62, 0.62, 0.62)
+LANE_PAINT, EGO_LANE = (1.0, 0.85, 0.0), (0.0, 0.8, 1.0)
+LANE_HEADS = ("lane", "ego")                     # extra outputs of a lane model, as probabilities
 # the LiDAR view's virtual camera (LiDAR frame, m): 12 m behind and 15 m above the LiDAR, looking at the road 14 m ahead
 CHASE_EYE, CHASE_TARGET, CHASE_FOCAL, CHASE_SIZE = (-12.0, 0.0, 15.0), (14.0, 0.0, -1.73), 700.0, (1600, 720)
 GROUND_M = 0.3                                   # points this close to z_g are ground (as the occluder floor of 0.3 m)
@@ -80,7 +84,7 @@ def image_points(grid_uv: np.ndarray, crop_left: int):
 
 
 def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int, t: float = 0.5,
-               focal_px: float = 552.0):
+               focal_px: float = 552.0, lane_uv=None):
     fig = Figure(figsize=(16, 4.6))
     ax = fig.add_axes([0.005, 0.02, 0.76, 0.9])
     scale = 0.76 * 16 * 72 / image.shape[1]                 # points per image pixel in this figure
@@ -94,6 +98,13 @@ def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int
         side = focal_px * grid.res / np.maximum(dist[sel], 1.0) * scale   # a cell's projected width, in points
         ax.scatter(u[sel], v[sel], s=np.clip(side, 1.0, 40.0) ** 2, c=[colour], marker="s", alpha=0.30,
                    linewidths=0)
+    if "ego" in probs:                                       # a lane model: the ego lane, then the markings on top
+        sel = (probs["ego"] >= t) & np.isfinite(u)
+        ax.scatter(u[sel], v[sel], s=4, c=[EGO_LANE], marker="o", alpha=0.6, linewidths=0)
+    if "lane" in probs and lane_uv is not None:
+        lu, lv = image_points(lane_uv, crop_left)
+        sel = (probs["lane"] >= t) & np.isfinite(lu)
+        ax.scatter(lu[sel], lv[sel], s=3, c=[LANE_PAINT], marker="s", alpha=0.9, linewidths=0)
     ax.set_xlim(-0.5, image.shape[1] - 0.5)
     ax.set_ylim(image.shape[0] - 0.5, -0.5)
     ax.axis("off")
@@ -102,7 +113,21 @@ def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int
     bx.imshow(BEVGrid.to_display(bev_classes(probs, t).transpose(2, 0, 1)).transpose(1, 2, 0),
               extent=(grid.y_max, grid.y_min, grid.x_min, grid.x_max), interpolation="nearest")
     bx.plot([0], [0.6], marker="^", ms=9, color="white", mec="black")              # the ego car, facing up
-    bx.set_title("BEV: free road green, occupied red, unknown dark", fontsize=8)
+    title = "BEV: free road green, occupied red, unknown dark"
+    if "lane" in probs:
+        lane_grid = BEVGrid(grid.x_min, grid.x_max, grid.y_min, grid.y_max, grid.res * probs["road"].shape[0]
+                            / probs["lane"].shape[0])
+        rgba = np.zeros(probs["lane"].shape + (4,))
+        rgba[probs["lane"] >= t] = LANE_PAINT + (1.0,)
+        bx.imshow(BEVGrid.to_display(rgba.transpose(2, 0, 1)).transpose(1, 2, 0), interpolation="nearest",
+                  extent=(lane_grid.y_max, lane_grid.y_min, lane_grid.x_min, lane_grid.x_max))
+        title += ";\nmarkings yellow, ego lane cyan"
+    if "ego" in probs and (probs["ego"] >= t).any():
+        gx, gy = grid.center_grid()
+        bx.contour(gy, gx, probs["ego"], levels=[t], colors=[EGO_LANE], linewidths=1.0)
+    bx.set_xlim(grid.y_max, grid.y_min)
+    bx.set_ylim(grid.x_min, grid.x_max)
+    bx.set_title(title, fontsize=8)
     bx.tick_params(labelsize=7)
     bx.set_xlabel("y (m, left)", fontsize=7)
     bx.set_ylabel("x (m, ahead)", fontsize=7)
@@ -149,7 +174,7 @@ def chase_view(points, eye=CHASE_EYE, target=CHASE_TARGET, focal=CHASE_FOCAL, si
 def point_colours(probs: dict, cell, height, t: float = 0.5) -> np.ndarray:
     """[N, 3] colours of scan points by their cell's prediction: ground points of free cells green, points of occupied
     cells red, of unknown cells dark grey, the rest (above free road, or in cells seen but not free) light grey."""
-    flat = {k: v.reshape(-1)[cell] for k, v in probs.items()}
+    flat = {k: probs[k].reshape(-1)[cell] for k in HEADS}
     colours = np.empty((len(cell), 3))
     colours[:] = OTHER
     colours[flat["unk"] >= t] = UNKNOWN
@@ -328,22 +353,24 @@ def main(argv=None):
           flush=True)
 
     data = ScanFrames(seq, frames, grid, res.inputs, objects, res.objects, object_inputs=res.model.objects,
-                      perturb=parse_spec(args.perturb))
+                      perturb=parse_spec(args.perturb), lanes=res.model.lanes)
     loader = torch.utils.data.DataLoader(data, batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate)
     (args.out / "maps").mkdir(parents=True, exist_ok=True)
     shares, t0 = [], time.time()
     with torch.no_grad():
         for batch in loader:
             pred = model(to_device(batch, device))
-            probs = {k: torch.sigmoid(pred[k].float()).cpu().numpy() for k in HEADS}
+            probs = {k: torch.sigmoid(pred[k].float()).cpu().numpy() for k in HEADS + LANE_HEADS if k in pred}
             for i, f in enumerate(batch["frame"].tolist()):
                 p_i = {k: v[i] for k, v in probs.items()}
                 free = d_free(p_i)
-                np.savez_compressed(args.out / "maps" / f"{f:010d}.npz", d_free=free,
+                extra = {"c_free": free & (p_i["ego"] >= 0.5)} if "ego" in p_i else {}
+                np.savez_compressed(args.out / "maps" / f"{f:010d}.npz", d_free=free, **extra,
                                     **{f"p_{k}": v.astype(np.float16) for k, v in p_i.items()})
                 title = f"{seq.fid(f)} · {model_cfg.mode}" + (f" · {args.perturb}" if args.perturb else "")
                 draw_frame(args.out / "frames" / f"{f:010d}.png", title, seq.image(f), p_i,
-                           batch["grid_uv"][i].numpy(), grid, crop_left, focal_px=float(seq.camera.K[0, 0]))
+                           batch["grid_uv"][i].numpy(), grid, crop_left, focal_px=float(seq.camera.K[0, 0]),
+                           lane_uv=batch["grid_uv_lane"][i].numpy() if "grid_uv_lane" in batch else None)
                 if args.lidar_view:
                     draw_lidar_frame(args.out / "lidar" / f"{f:010d}.png", title + " · LiDAR view", p_i,
                                      *batch_points(batch, i, grid), grid, res.inputs.ground.plane)

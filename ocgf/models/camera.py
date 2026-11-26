@@ -99,12 +99,15 @@ class CameraEncoder(nn.Module):
         self.register_buffer("mean", torch.tensor(IMAGENET_MEAN).view(1, 3, 1, 1), persistent=False)
         self.register_buffer("std", torch.tensor(IMAGENET_STD).view(1, 3, 1, 1), persistent=False)
 
-    def forward(self, image):
+    def forward(self, image, return_s4: bool = False):
+        """Fused stride-8 features; with return_s4 also the stem's stride-4 level [B, 64, H/4, W/4] (lane path)."""
         x = (image.float() / 255.0 - self.mean) / self.std
-        s8 = self.stem(x)
+        s4 = self.stem[1](self.stem[0](x))
+        s8 = self.stem[2](s4)
         tok = self.tokens(self.backbone(x).to(s8.dtype))
         tok = F.interpolate(tok, size=s8.shape[-2:], mode="bilinear", align_corners=False)
-        return self.fuse(torch.cat([s8, tok], dim=1))
+        fused = self.fuse(torch.cat([s8, tok], dim=1))
+        return (fused, s4) if return_s4 else fused
 
 
 def lift(features, grid_uv, valid):

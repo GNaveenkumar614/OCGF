@@ -26,6 +26,9 @@ target's 0.5 contour (1000 where the frame has no contour), for the boundary-wei
 Objects ("O_B" [9, nx, ny], with objects given): ocgf.datasets.objects.object_channels, from the MTrans boxes of the
 frame; the original camera is used, because the detector's 2D boxes are in the original image.
 
+Lanes (branch lanes/v1, lanes=True): the lane inputs grid_uv_lane, M_C_lane and P_L, and with lane_targets the
+targets lane_t, dir_t, ego_t and lane_img_t (ocgf.datasets.lane_inputs).
+
 LiDAR points ("pt_feats" [N, 10], "pt_cell" [N], "pt_uv" [N, 2]): per point x/50, y/20, z, intensity, height above z_g, offset to the
 cell centre (x, y, in cells), offset to the mean of the cell's points (x, y, z); the flat cell index ix * ny + iy;
 and each point's grid_sample coordinates in the image (OUTSIDE when it is not seen), for the LiDAR-anchored camera
@@ -39,6 +42,7 @@ from scipy.ndimage import binary_dilation, distance_transform_edt
 from ..geometry.bev_grid import BEVGrid
 from ..geometry.ground import plane_z
 from ..geometry.projection import project
+from .lane_inputs import LANE_GRID, image_lane_target, paint_raster, refine
 from .objects import ObjectConfig, object_channels
 
 IMAGE_W, IMAGE_H = 1400, 392
@@ -131,9 +135,11 @@ def boundary_distance(road_t: np.ndarray, grid: BEVGrid) -> np.ndarray:
 
 
 def build_sample(image: np.ndarray, points, camera, record: dict, grid: BEVGrid = BEVGrid(),
-                 plane=(0.0, 0.0, -1.73), objects=None, obj_cfg: ObjectConfig = ObjectConfig()) -> dict:
+                 plane=(0.0, 0.0, -1.73), objects=None, obj_cfg: ObjectConfig = ObjectConfig(), lanes: bool = False,
+                 lane_targets: dict | None = None) -> dict:
     """The student's sample for one frame. record: ocgf.training.targets.load_record() of the same frame (BEV inputs
-    and, for training frames, targets); objects: its FrameObjects, for models with object channels."""
+    and, for training frames, targets); objects: its FrameObjects, for models with object channels; lanes: add the lane
+    inputs; lane_targets: lane_inputs.read_lane_targets() of the frame (training)."""
     img, cam, rows = prepare_image(image, camera)
     cols = real_columns(image.shape[1])
     grid_uv, in_view = cell_projection(cam, record["z_g"], grid, rows, cols)
@@ -153,4 +159,12 @@ def build_sample(image: np.ndarray, points, camera, record: dict, grid: BEVGrid 
             sample[key] = record[key]
     if "road_t" in record:
         sample["road_bd"] = boundary_distance(record["road_t"], grid)
+    if lanes:
+        sample["grid_uv_lane"], in_view_lane = cell_projection(cam, refine(record["z_g"]), LANE_GRID, rows, cols)
+        sample["M_C_lane"] = refine(m_c) & in_view_lane
+        sample["P_L"] = paint_raster(points, record["z_g"], grid, LANE_GRID)
+        if lane_targets is not None:
+            sample.update({k: lane_targets[k] for k in ("lane_t", "dir_t", "ego_t")})
+            sample["lane_img_t"] = image_lane_target(lane_targets["lane_t"], record["z_g"], m_c, cam, rows, cols,
+                                                     float(plane[2]), grid, LANE_GRID)
     return sample

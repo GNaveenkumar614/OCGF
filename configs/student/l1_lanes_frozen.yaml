@@ -1,0 +1,6 @@
+# Lanes L1, lane-only training (branch lanes/v1): start from a trained E0c run (train_student.py --init-from) and train
+# only the lane path; the camera, LiDAR, fusion, U-Net and road/occupancy/unknown heads stay frozen (batch norm
+# included), so the free-road outputs are exactly the E0c run's. The recommended first lane run.
+base: l1_lanes.yaml
+model:
+  lanes_only_training: true

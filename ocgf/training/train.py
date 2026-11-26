@@ -74,9 +74,11 @@ def trainable_state(model) -> dict:
     return {k: v for k, v in model.state_dict().items() if not k.startswith(FROZEN_PREFIX)}
 
 
-def load_trainable_state(model, state: dict) -> None:
+def load_trainable_state(model, state: dict, allow_missing: tuple = ()) -> None:
+    """Load a checkpoint's state; the frozen backbone (and parameters under allow_missing prefixes, e.g. a lane path
+    the checkpoint's model did not have) may be missing."""
     missing, unexpected = model.load_state_dict(state, strict=False)
-    missing = [k for k in missing if not k.startswith(FROZEN_PREFIX)]
+    missing = [k for k in missing if not k.startswith((FROZEN_PREFIX,) + tuple(allow_missing))]
     if missing or unexpected:
         raise RuntimeError(f"checkpoint does not match the model: missing {missing[:5]}, unexpected {unexpected[:5]}")
 

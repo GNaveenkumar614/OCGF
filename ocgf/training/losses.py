@@ -14,6 +14,16 @@ L = road * L_road + occ * L_occ + unk * L_unk + aux * L_aux + boundary * L_bound
                   (moving objects); needs the earlier frame's prediction (prev_out)
 Each term is a masked mean whose denominator is clamped to >= 1, so an all-ignored batch gives a zero, never a NaN.
 The S3 ablation sets cross and temporal to 0.
+
+Lanes (branch lanes/v1; only when the model has the lane path and the batch the lane teacher's targets):
+  + lane * L_lane + lane_dir * L_dir + ego * L_ego + lane_image * L_lane_image
+  L_lane, L_lane_image  focal BCE (soft targets, focal_gamma) + Tversky (tversky_alpha on false positives,
+                        tversky_beta on false negatives) on the paint target in BEV and in the image: paint covers a few
+                        percent of the cells, so plain BCE learns "no paint" everywhere (a Focal + Tversky choice as in
+                        Selvarajan et al., Sci Rep 2026)
+  L_dir                 1 - cos of the angle between the predicted and the target (cos 2θ, sin 2θ) where
+                        the target is defined
+  L_ego                 masked BCE on the ego-lane target
 """
 from __future__ import annotations
 
@@ -33,6 +43,13 @@ class LossWeights:
     boundary_sigma: float = 0.5        # m
     cross: float = 0.1
     temporal: float = 0.1
+    lane: float = 1.0
+    lane_dir: float = 0.2
+    ego: float = 0.5
+    lane_image: float = 0.5
+    focal_gamma: float = 2.0
+    tversky_alpha: float = 0.3
+    tversky_beta: float = 0.7
 
     @classmethod
     def from_dict(cls, d: dict | None) -> LossWeights:
@@ -49,6 +66,28 @@ def masked_bce(logits, target, mask=None, weight=None):
     loss = F.binary_cross_entropy_with_logits(logits, torch.nan_to_num(target, nan=0.0).clamp(0, 1), reduction="none")
     w = keep.float() if weight is None else keep.float() * weight.float()
     return (loss * w).sum() / w.sum().clamp(min=1)
+
+
+def focal_tversky(logits, target, gamma: float = 2.0, alpha: float = 0.3, beta: float = 0.7):
+    """Focal BCE against a soft target plus the Tversky loss, over the cells where the target is finite. Smoothed by
+    1, so a batch without paint or without targets gives a finite value (0 when nothing is predicted)."""
+    logits, target = logits.float(), target.float()
+    keep = torch.isfinite(target).float()
+    t = torch.nan_to_num(target, nan=0.0).clamp(0, 1)
+    p = torch.sigmoid(logits)
+    bce = F.binary_cross_entropy_with_logits(logits, t, reduction="none")
+    focal = ((t - p).abs() ** gamma * bce * keep).sum() / keep.sum().clamp(min=1)
+    tp, fp, fn = (p * t * keep).sum(), (p * (1 - t) * keep).sum(), ((1 - p) * t * keep).sum()
+    return focal + 1 - (tp + 1) / (tp + alpha * fp + beta * fn + 1)
+
+
+def direction_loss(pred, target):
+    """1 - cos of the angle between the predicted (normalised) and the target (cos 2θ, sin 2θ) [B, 2, ...], where the
+    target is defined."""
+    keep = torch.isfinite(target).all(dim=1)
+    pred = F.normalize(pred.float(), dim=1, eps=1e-6)
+    cos = (pred * torch.nan_to_num(target.float(), nan=0.0)).sum(dim=1)
+    return masked_mean(1 - cos, keep)
 
 
 def masked_mean(values, mask):
@@ -106,4 +145,13 @@ def student_loss(out: dict, batch: dict, weights: LossWeights = LossWeights(), p
     if weights.temporal and prev_out is not None and "warp_grid" in batch:
         parts["temporal"] = temporal(out, prev_out, batch)
         total = total + weights.temporal * parts["temporal"]
+    if "lane" in out and "lane_t" in batch:
+        ft = dict(gamma=weights.focal_gamma, alpha=weights.tversky_alpha, beta=weights.tversky_beta)
+        parts["lane"] = focal_tversky(out["lane"], batch["lane_t"], **ft)
+        parts["lane_dir"] = direction_loss(out["lane_dir"], batch["dir_t"])
+        parts["ego"] = masked_bce(out["ego"], batch["ego_t"])
+        total = total + weights.lane * parts["lane"] + weights.lane_dir * parts["lane_dir"] + weights.ego * parts["ego"]
+        if "lane_image" in out and "lane_img_t" in batch:
+            parts["lane_image"] = focal_tversky(out["lane_image"], batch["lane_img_t"], **ft)
+            total = total + weights.lane_image * parts["lane_image"]
     return total, parts

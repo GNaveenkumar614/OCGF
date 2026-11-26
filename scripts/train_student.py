@@ -8,6 +8,10 @@
         --sequence 2013_05_28_drive_0000_sync --road-labels /kaggle/input --objects /kaggle/input \
         --split configs/splits/kitti360_d0000_dev_v1.json --records /kaggle/temp/bev_records \
         --stage-dir /kaggle/temp/stage --out /kaggle/working/runs/e1_objects_s0 --seed 0
+    python scripts/train_student.py --config configs/student/l1_lanes_frozen.yaml --input-root /kaggle/input \
+        --sequence 2013_05_28_drive_0000_sync --road-labels /kaggle/input --lane-labels /kaggle/input \
+        --init-from /kaggle/input/ocgf-runs-e0-s0/e0_concat_s0 --split configs/splits/kitti360_d0000_dev_v1.json \
+        --records /kaggle/temp/bev_records --stage-dir /kaggle/temp/stage --out /kaggle/working/runs/l1_lanes_s0
 
 Frames: the road-labelled frames in the split's train part (and its val part, for a loss against the teachers' labels
 that only shows convergence). The split is frame-level for one drive (kitti360_d0000_dev_v1: starter phase, debugging
@@ -15,6 +19,9 @@ only) or drive-level (kitti360_paper_v1). BEV records are built for any frame th
 holds one configuration only (inputs, targets, object file). With objects (the config's `objects:` switches),
 --objects is searched for each drive's MTrans object file. Writes train.log, metrics.jsonl, ckpt/last.pt and
 manifest.json (resolved config, seed, git commit, frames, object file) to --out; the same command again resumes.
+Lanes (branch lanes/v1, `model.lanes: true`): --lane-labels is searched for each drive's lane teacher output (frames
+it did not label get all-ignored lane targets); with `model.lanes_only_training`, --init-from names a trained road run
+whose weights start the model, and only the lane path trains.
 """
 import argparse
 import json
@@ -31,11 +38,11 @@ from ocgf.datasets.locate import describe_prepared, find_object_file, find_outpu
 from ocgf.datasets.objects import read_object_file
 from ocgf.datasets.splits import from_ranges
 from ocgf.geometry.bev_grid import BEVGrid
-from ocgf.models.student import Student
+from ocgf.models.student import LANE_PREFIX, Student
 from ocgf.training.data import StudentFrames, previous_frames
 from ocgf.training.experiment import load_config, resolve
 from ocgf.training.targets import build_targets, read_road_label, save_record
-from ocgf.training.train import seed_everything, train
+from ocgf.training.train import load_trainable_state, seed_everything, train
 from ocgf.utils.provenance import write_manifest
 from ocgf.utils.staging import parallel_copy
 
@@ -63,6 +70,15 @@ def find_label_dir(root: Path, sequence: str) -> Path:
     found = find_outputs(root, sequence, "teacher", "road")
     if not found:
         raise FileNotFoundError(f"no road labels for {sequence} under {root}: attach the road teacher's output")
+    return found[0]
+
+
+def find_lane_dir(root: Path, sequence: str) -> Path:
+    """The lane teacher's folder for the sequence under root: its manifest says so."""
+    found = find_outputs(root, sequence, "teacher", "lane")
+    if not found:
+        raise FileNotFoundError(f"no lane labels for {sequence} under {root}: attach the lane teacher's output "
+                                f"(notebook 10)")
     return found[0]
 
 
@@ -130,6 +146,8 @@ def main(argv=None):
     p.add_argument("--max-frames", type=int, help="use at most this many train frames per drive (trials)")
     p.add_argument("--device")
     p.add_argument("--smoke", type=int, default=0, help="N steps of one epoch and a checkpoint reload check")
+    p.add_argument("--lane-labels", type=Path, help="lanes: where to find the lane teacher's output per drive")
+    p.add_argument("--init-from", type=Path, help="a trained run (ckpt/last.pt) whose weights start the model")
     args = p.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -147,8 +165,19 @@ def main(argv=None):
     log(f"config {args.config} (seed {seed}): {json.dumps({k: cfg.get(k) for k in ('model', 'objects', 'loss', 'train')})}")
     if res.uses_objects and args.objects is None:
         sys.exit(f"the config uses objects {res.switches}: pass --objects (where the MTrans object files are)")
+    if res.model.lanes and args.lane_labels is None:
+        sys.exit("the config has the lane path: pass --lane-labels (the lane teacher's output, notebook 10)")
+    own_ckpt = (args.out / "ckpt" / "last.pt").exists()
+    if res.model.lanes_only_training and args.init_from is None and not own_ckpt:
+        sys.exit("lanes_only_training starts from a trained road model: pass --init-from <run folder>")
+    if args.init_from and not (args.init_from / "ckpt" / "last.pt").exists():
+        sys.exit(f"--init-from {args.init_from}: no ckpt/last.pt there")
     seed_everything(seed)               # the initial weights follow the seed too
     model = Student(res.model)          # first: the backbone download fails in seconds, not after staging and records
+    if args.init_from and not own_ckpt:
+        init = torch.load(args.init_from / "ckpt" / "last.pt", map_location="cpu", weights_only=False)
+        load_trainable_state(model, init["model"], allow_missing=(LANE_PREFIX,))
+        log(f"weights from {args.init_from} (epoch {init['epoch']} of {init['epochs']}); the lane path starts fresh")
 
     split = json.loads(args.split.read_text())
     if args.dataset_map:
@@ -157,7 +186,7 @@ def main(argv=None):
         seqs = [Kitti360Sequence(sequence=s, components=prepared_drive(args.input_root, s)) for s in args.sequence]
         for s in args.sequence:
             log(describe_prepared(args.input_root, s))
-    train_sets, val_sets, frames_info, object_files = [], [], {}, {}
+    train_sets, val_sets, frames_info, object_files, lane_files = [], [], {}, {}, {}
     for seq in seqs:
         label_dir = find_label_dir(args.road_labels, seq.sequence)
         labelled = np.array(sorted(int(f.stem) for f in label_dir.glob("*.npz")), np.int64)
@@ -193,6 +222,18 @@ def main(argv=None):
         rec_dir = args.records / seq.sequence
         ensure_records(seq, needed, label_dir, rec_dir, res, objects, obj_src, log,
                        args.stage_dir / "road_labels" / seq.sequence if args.stage_dir else None, args.threads)
+        lane_dir = None
+        if res.model.lanes:
+            lane_dir = find_lane_dir(args.lane_labels, seq.sequence)
+            have = [f for f in needed if (lane_dir / f"{f:010d}.npz").exists()]
+            log(f"{seq.sequence}: lane labels from {lane_dir} for {len(have)} of {len(needed)} frames "
+                f"(the others get all-ignored lane targets)")
+            if args.stage_dir:
+                dst = args.stage_dir / "lane_labels" / seq.sequence
+                parallel_copy([(lane_dir / f"{f:010d}.npz", dst / f"{f:010d}.npz") for f in have], args.threads, log,
+                              every=500)
+                lane_dir = dst
+            lane_files[seq.sequence] = str(lane_dir)
         plane = res.inputs.ground.plane
         model_objects = objects if res.model.objects else None
         for part, sets in (("train", train_sets), ("val", val_sets)):
@@ -202,7 +243,7 @@ def main(argv=None):
                     log(f"{seq.sequence} {part}: {len(prev)} of {len(parts[part])} frames paired with an earlier frame "
                         f"(temporal consistency)")
                 sets.append(StudentFrames(seq, parts[part], rec_dir, plane=plane, objects=model_objects,
-                                          obj_cfg=res.objects, prev=prev))
+                                          obj_cfg=res.objects, prev=prev, lanes=res.model.lanes, lane_dir=lane_dir))
     log(f"frames per drive: {frames_info}")
     if not train_sets:
         sys.exit("no training frames: check --split, --road-labels and --sequence")
@@ -210,7 +251,8 @@ def main(argv=None):
     val_set = torch.utils.data.ConcatDataset(val_sets) if val_sets else None
 
     run = {"config": cfg, "seed": seed, "frames": frames_info, "split": split.get("name"),
-           "road_labels": str(args.road_labels), "records": str(args.records), "object_files": object_files}
+           "road_labels": str(args.road_labels), "records": str(args.records), "object_files": object_files,
+           "lane_labels": lane_files or None, "init_from": str(args.init_from) if args.init_from else None}
     write_manifest(args.out / "manifest.json", kind="student_run", **run)
     result = train(model, train_set, val_set, res.train, res.loss, args.out, args.device, seed, args.smoke, run, log)
     write_manifest(args.out / "manifest.json", kind="student_run", result=result, **run)

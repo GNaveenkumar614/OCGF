@@ -15,6 +15,12 @@ Camera lifting (modes other than camera_ipm), for the lifting ablations:
   flat            sample at the calibrated plane, with everything else unchanged (A2)
   lidar_anchored  sample at the LiDAR points' pixels and average per cell; cells without a seen point get none (A1)
 
+Lanes (branch lanes/v1, `lanes: true`; off by default, and then the model is exactly as before): a lane path beside
+the road path (ocgf.models.lane) adds lane (paint heatmap, 0.125 m), lane_dir, ego (ego lane, 0.25 m) and lane_image
+(paint in the image, stride 4). It reads the road U-Net's features but never feeds back, so road, occupancy and unknown
+do not change when it is added. lanes_only_training trains only the lane path (the rest frozen, batch norm included),
+starting from a trained road model, so its free-space outputs stay exactly the same.
+
 Reliability channels Q (8): the sample's Q_geo (log points, range, r_g, ground returns, camera shadow, camera
 validity), the camera road score's entropy H_cam (detached, from the camera auxiliary head) and q_obj (O_B's object
 confidence; 0 without objects). Auxiliary road heads on F_C and F_L (1x1 convs) are trained on the road target where
@@ -29,7 +35,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .blocks import conv_block as _block
 from .camera import CameraEncoder, lift, lift_at_points, make_backbone
+from .lane import LaneBranch
 from .lidar import PillarEncoder
 from .ocgf import Gate
 
@@ -40,6 +48,7 @@ Q_CHANNELS = ("log_points", "range", "r_g", "M_L", "shadow_cam", "M_C", "H_cam",
 MODES = ("camera_ipm", "camera", "lidar", "concat", "ocgf")
 LIFTINGS = ("ground", "flat", "lidar_anchored")
 HEADS = ("road", "occ", "unk")
+LANE_PREFIX = "lane."            # the lane path's parameters in the state dict
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,9 @@ class StudentConfig:
     gate_q: bool = True                      # ocgf mode: the learned gate sees Q (E4: without)
     gate_objects: bool = True                # ocgf mode with objects: the gate sees O_B (E2)
     lifting: str = "ground"                  # camera lifting: ground | flat (A2) | lidar_anchored (A1)
+    lanes: bool = False                      # the lane path (branch lanes/v1); off: the model is exactly as before
+    lane_channels: int = 32
+    lanes_only_training: bool = False        # train the lane path only; everything else frozen (from a road model)
 
     @classmethod
     def from_dict(cls, d: dict | None) -> StudentConfig:
@@ -65,17 +77,16 @@ class StudentConfig:
             raise ValueError(f"mode {cfg.mode!r} is not one of {MODES}")
         if cfg.lifting not in LIFTINGS:
             raise ValueError(f"lifting {cfg.lifting!r} is not one of {LIFTINGS}")
+        if cfg.lanes and cfg.mode == "camera_ipm":
+            raise ValueError("lanes need the scan's ground surface: not with camera_ipm (no LiDAR anywhere)")
+        if cfg.lanes_only_training and not cfg.lanes:
+            raise ValueError("lanes_only_training needs lanes: true")
         return cfg
 
     def to_dict(self) -> dict:
         d = asdict(self)
         d["grid_shape"] = list(self.grid_shape)
         return d
-
-
-def _block(cin, cout):
-    return nn.Sequential(nn.Conv2d(cin, cout, 3, padding=1, bias=False), nn.BatchNorm2d(cout), nn.ReLU(inplace=True),
-                         nn.Conv2d(cout, cout, 3, padding=1, bias=False), nn.BatchNorm2d(cout), nn.ReLU(inplace=True))
 
 
 class UNet(nn.Module):
@@ -126,6 +137,10 @@ class Student(nn.Module):
                                        nn.ReLU(inplace=True)) if cin != c else nn.Identity())
         self.decoder = UNet(c + (N_OBJECT_CHANNELS if cfg.objects else 0), c)
         self.heads = nn.Conv2d(c, len(HEADS), 1)
+        if cfg.lanes:
+            gated = cfg.mode == "ocgf" and cfg.gate == "learned"
+            self.lane = LaneBranch(c, self.uses_camera, self.uses_lidar, gated,
+                                   len(Q_CHANNELS) if gated and cfg.gate_q else 0, cfg.lane_channels)
 
     def reliability(self, batch: dict, aux_camera_logits, valid_camera):
         """Q [B, 8, nx, ny]: Q_geo, H_cam (detached, 0 where the camera is invalid), q_obj."""
@@ -135,9 +150,12 @@ class Student(nn.Module):
         return torch.cat([q_geo, h_cam, q_obj], dim=1)
 
     def forward(self, batch: dict) -> dict:
-        out, feats = {}, {}
+        out, feats, s4, q = {}, {}, None, None
         if self.uses_camera:
-            img = self.camera(batch["image"])
+            if self.cfg.lanes:
+                img, s4 = self.camera(batch["image"], return_s4=True)
+            else:
+                img = self.camera(batch["image"])
             if self.cfg.mode == "camera_ipm":
                 valid_c = batch["fov_flat"]
                 feats["F_C"] = lift(img, batch["grid_uv_flat"], valid_c)
@@ -166,9 +184,25 @@ class Student(nn.Module):
             x = self.fuse(torch.cat(list(feats.values()), dim=1))
         if self.cfg.objects:
             x = torch.cat([x, batch["O_B"].to(x.dtype)], dim=1)
-        logits = self.heads(self.decoder(x))
+        road_features = self.decoder(x)
+        logits = self.heads(road_features)
         out.update({name: logits[:, k] for k, name in enumerate(HEADS)})
+        if self.cfg.lanes:
+            q = out.get("Q") if self.cfg.gate_q else None
+            out.update(self.lane(batch, img if self.uses_camera else None, s4, road_features, q))
         return out
 
     def trainable_parameters(self):
+        if self.cfg.lanes_only_training:
+            return [p for n, p in self.named_parameters() if n.startswith(LANE_PREFIX) and p.requires_grad]
         return [p for p in self.parameters() if p.requires_grad]
+
+    def train(self, mode: bool = True):
+        """With lanes_only_training everything but the lane path stays in eval mode, so its batch-norm statistics
+        (and with them the road, occupancy and unknown outputs) never change."""
+        super().train(mode)
+        if self.cfg.lanes_only_training and mode:
+            for name, module in self.named_children():
+                if name != "lane":
+                    module.eval()
+        return self

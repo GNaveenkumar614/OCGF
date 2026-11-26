@@ -1,0 +1,15 @@
+# Lanes L1 (branch lanes/v1): the simple-fusion model (E0c) with the lane path, everything trained jointly from
+# scratch on the road teacher's and the lane teacher's targets (train_student.py --lane-labels). Its free-road results
+# are new numbers, not E0c's. For E0c's exact free-road outputs with lanes added, use l1_lanes_frozen.yaml.
+base: e0_concat.yaml
+model:
+  lanes: true
+  lane_channels: 32
+loss:
+  lane: 1.0              # paint heatmap, 0.125 m: focal BCE + Tversky
+  lane_dir: 0.2          # line direction (cos 2θ, sin 2θ)
+  ego: 0.5               # ego lane, 0.25 m
+  lane_image: 0.5        # paint in the image, stride 4 (the teacher's paint projected into the image)
+  focal_gamma: 2.0
+  tversky_alpha: 0.3     # false positives
+  tversky_beta: 0.7      # false negatives (thin markings: favour recall)

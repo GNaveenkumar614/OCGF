@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from ..datasets.bev_inputs import BEVInputConfig, bev_inputs
+from ..datasets.lane_inputs import read_lane_targets
 from ..datasets.objects import FrameObjects, ObjectConfig
 from ..datasets.student_sample import build_sample
 from ..evaluation.perturb import perturb_image, perturb_objects, perturb_points
@@ -16,7 +17,7 @@ from .targets import load_record
 
 # what the model reads from a sample; a paired earlier frame (temporal consistency) carries these under "prev/"
 MODEL_KEYS = ("image", "grid_uv", "M_C", "grid_uv_flat", "fov_flat", "pt_feats", "pt_cell", "pt_uv", "Q_geo",
-              "valid_L", "O_B")
+              "valid_L", "O_B", "grid_uv_lane", "M_C_lane", "P_L")
 
 
 def previous_frames(seq, frames, available, min_m: float = 2.0, max_m: float = 7.5) -> dict[int, int]:
@@ -56,21 +57,27 @@ class StudentFrames(torch.utils.data.Dataset):
     objects: {frame: FrameObjects} for models with object channels (O_B), else None. prev: {frame: earlier frame}
     (previous_frames) for the temporal-consistency term: each sample then also carries the earlier frame's model inputs
     and unknown target under "prev/", the warp of its grid onto this frame's ("warp_grid", "warp_inside") and
-    "has_prev" (False for frames without a pair, which then repeat their own inputs and drop out of the term)."""
+    "has_prev" (False for frames without a pair, which then repeat their own inputs and drop out of the term).
+    lanes: add the lane inputs; lane_dir: the lane teacher's folder for this sequence (targets; a frame it did not
+    label gets all-ignored lane targets)."""
 
     def __init__(self, seq, frames, record_dir, grid: BEVGrid = BEVGrid(), plane=(0.0, 0.0, -1.73), objects=None,
-                 obj_cfg: ObjectConfig = ObjectConfig(), prev: dict | None = None):
+                 obj_cfg: ObjectConfig = ObjectConfig(), prev: dict | None = None, lanes: bool = False,
+                 lane_dir=None):
         self.seq, self.frames = seq, [int(f) for f in frames]
         self.record_dir, self.grid, self.plane = Path(record_dir), grid, tuple(plane)
         self.objects, self.obj_cfg, self.prev = objects, obj_cfg, prev
+        self.lanes, self.lane_dir = lanes, Path(lane_dir) if lane_dir is not None else None
 
     def __len__(self):
         return len(self.frames)
 
     def _sample(self, f: int) -> dict:
         record = load_record(self.record_dir / f"{f:010d}.npz")
+        lane_targets = read_lane_targets(self.lane_dir / f"{f:010d}.npz") if self.lane_dir is not None else None
         return _to_torch(build_sample(self.seq.image(f), self.seq.points(f), self.seq.camera, record, self.grid,
-                                      self.plane, _frame_objects(self.objects, f), self.obj_cfg))
+                                      self.plane, _frame_objects(self.objects, f), self.obj_cfg, self.lanes,
+                                      lane_targets))
 
     def __getitem__(self, i):
         f = self.frames[i]
@@ -99,10 +106,10 @@ class ScanFrames(torch.utils.data.Dataset):
 
     def __init__(self, seq, frames, grid: BEVGrid = BEVGrid(), inputs_cfg: BEVInputConfig = BEVInputConfig(),
                  objects=None, obj_cfg: ObjectConfig = ObjectConfig(), object_inputs: bool = False,
-                 perturb: dict | None = None, seed: int = 0):
+                 perturb: dict | None = None, seed: int = 0, lanes: bool = False):
         self.seq, self.frames, self.grid, self.cfg = seq, [int(f) for f in frames], grid, inputs_cfg
         self.objects, self.obj_cfg, self.object_inputs = objects, obj_cfg, object_inputs
-        self.perturb, self.seed = perturb or {}, seed
+        self.perturb, self.seed, self.lanes = perturb or {}, seed, lanes
 
     def __len__(self):
         return len(self.frames)
@@ -114,7 +121,7 @@ class ScanFrames(torch.utils.data.Dataset):
         objs = perturb_objects(_frame_objects(self.objects, f), self.perturb, f, self.seed)
         inputs = bev_inputs(points, self.seq.camera, self.grid, self.cfg, objs)
         s = build_sample(image, points, self.seq.camera, inputs, self.grid, self.cfg.ground.plane,
-                         objs if self.object_inputs else None, self.obj_cfg)
+                         objs if self.object_inputs else None, self.obj_cfg, self.lanes)
         out = _to_torch(s)
         out["frame"] = torch.tensor(f)
         return out

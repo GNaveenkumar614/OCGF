@@ -168,7 +168,7 @@ def main(argv=None):
                                    components=stage_drive(keep, frames, args.stage_dir / seq.sequence, args.threads))
         qa = set(np.array(frames)[np.linspace(0, len(frames) - 1, min(args.qa, len(frames))).astype(int)].tolist())
         data = ScanFrames(seq, frames, grid, in_cfg, objects, res.objects, object_inputs=res.model.objects,
-                          perturb=perturb, seed=args.perturb_seed)
+                          perturb=perturb, seed=args.perturb_seed, lanes=res.model.lanes)
         loader = torch.utils.data.DataLoader(data, batch_size=args.batch_size, num_workers=args.workers,
                                              collate_fn=collate)
         with torch.no_grad():

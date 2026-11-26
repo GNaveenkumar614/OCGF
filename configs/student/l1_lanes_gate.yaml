@@ -1,0 +1,15 @@
+# Lanes L1 on the main model (branch lanes/v1): e2_gate (OCGF gate, objects) with the lane path, whose own learned
+# gate weighs the stride-4 camera features against the scan's paint raster, with Q (H5 of the lane design). Needs the
+# MTrans objects as e2_gate does. Use lanes_only_training with --init-from an e2_gate run to keep its free-road outputs.
+base: e2_gate.yaml
+model:
+  lanes: true
+  lane_channels: 32
+loss:
+  lane: 1.0
+  lane_dir: 0.2
+  ego: 0.5
+  lane_image: 0.5
+  focal_gamma: 2.0
+  tversky_alpha: 0.3
+  tversky_beta: 0.7

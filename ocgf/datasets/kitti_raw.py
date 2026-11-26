@@ -5,22 +5,49 @@ Layout: <drive>/image_0c/data/<frame:010d>.png and <drive>/velodyne_points/data/
 colour camera (image_02) is used: image_00 and image_01 are greyscale, and the student was trained on KITTI-360's
 colour camera. Every frame with both an image and a scan is usable: no frame index, poses or labels are needed.
 
+Poses (only for the lane teacher, which accumulates scans): from the drive's OXTS GPS/IMU (oxts/data/<frame>.txt), as
+the raw devkit's convertOxtsToPose does, and calib_imu_to_velo.txt for the IMU-to-Velodyne transform. GPS/IMU poses are
+less precise than KITTI-360's SLAM poses, so accumulated markings may come out slightly blurred.
+
 Scans come back as a prepared KITTI-360 scan does: float32 [N, 5] (x, y, z, intensity, ring), the ring recovered from
 the raw point order before cropping to the same box. Same sensor (HDL-64E) and axes (x forward, y left, z up).
 """
 from __future__ import annotations
 
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
-from ..geometry.calib import kitti_raw_camera
+from ..geometry.calib import kitti_raw_camera, read_calib_file
+from ..geometry.transforms import invert_rigid, rigid
 from .ids import frame_id
 from .velodyne import CropBox, read_bin, ring_index
 
 DATASET = "kitti_raw"
 CALIB_FILES = ("calib_cam_to_cam.txt", "calib_velo_to_cam.txt")
+IMU_CALIB = "calib_imu_to_velo.txt"
+EARTH_RADIUS = 6378137.0                   # m, as in the raw devkit
+
+
+def oxts_poses(oxts: np.ndarray) -> np.ndarray:
+    """[N, 4, 4] IMU -> world from OXTS rows (lat, lon, alt, roll, pitch, yaw, ...), as the raw devkit's
+    convertOxtsToPose: a Mercator projection scaled at the first row's latitude, rotation Rz(yaw) Ry(pitch) Rx(roll),
+    and the first pose moved to the origin."""
+    lat, lon, alt, roll, pitch, yaw = (np.asarray(oxts, np.float64)[:, k] for k in range(6))
+    scale = np.cos(np.radians(lat[0]))
+    tx = scale * EARTH_RADIUS * np.radians(lon)
+    ty = scale * EARTH_RADIUS * np.log(np.tan(np.radians(90.0 + lat) / 2))
+    out = np.zeros((len(lat), 4, 4))
+    for i in range(len(lat)):
+        cr, sr, cp, sp, cy, sy = (np.cos(roll[i]), np.sin(roll[i]), np.cos(pitch[i]), np.sin(pitch[i]),
+                                  np.cos(yaw[i]), np.sin(yaw[i]))
+        Rx = np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+        Ry = np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]])
+        Rz = np.array([[cy, -sy, 0], [sy, cy, 0], [0, 0, 1]])
+        out[i] = rigid(Rz @ Ry @ Rx, (tx[i], ty[i], alt[i]))
+    return invert_rigid(out[0]) @ out if len(out) else out
 
 
 def find_calibration(drive_dir) -> Path:
@@ -40,8 +67,38 @@ class KittiRawSequence:
         self.sequence, self.cam, self.crop = self.drive.name, cam, crop
         self.paths = {"calibration": find_calibration(self.drive),
                       "images": self.drive / f"image_{cam:02d}" / "data",
-                      "scans": self.drive / "velodyne_points" / "data"}
+                      "scans": self.drive / "velodyne_points" / "data",
+                      "oxts": self.drive / "oxts" / "data"}
         self.camera = kitti_raw_camera(self.paths["calibration"], cam)
+
+    @cached_property
+    def T_pose_lidar(self) -> np.ndarray:
+        """Velodyne -> IMU (the OXTS pose frame), from calib_imu_to_velo.txt (IMU -> Velodyne)."""
+        path = self.paths["calibration"] / IMU_CALIB
+        if not path.is_file():
+            raise FileNotFoundError(f"no {IMU_CALIB} in {self.paths['calibration']}: poses need it")
+        c = read_calib_file(path)
+        return invert_rigid(rigid(c["R"].reshape(3, 3), c["T"]))
+
+    @cached_property
+    def _T_world_imu(self) -> dict[int, np.ndarray]:
+        files = sorted(self.paths["oxts"].glob("*.txt"))
+        if not files:
+            return {}
+        rows = np.array([np.loadtxt(p, dtype=np.float64).reshape(-1)[:6] for p in files])
+        return dict(zip((int(p.stem) for p in files), oxts_poses(rows)))
+
+    def posed_frames(self) -> np.ndarray:
+        """Frames with an OXTS pose, sorted."""
+        return np.array(sorted(self._T_world_imu), dtype=np.int64)
+
+    def T_world_lidar(self, frame: int) -> np.ndarray:
+        if frame not in self._T_world_imu:
+            raise KeyError(f"{self.fid(frame)} has no OXTS pose")
+        return self._T_world_imu[frame] @ self.T_pose_lidar
+
+    def scan_frames(self) -> list[int]:
+        return sorted(int(p.stem) for p in self.paths["scans"].glob("*.bin"))
 
     def usable_frames(self) -> np.ndarray:
         """Frames with both an image and a scan, sorted."""
@@ -62,12 +119,14 @@ class KittiRawSequence:
         return np.column_stack([raw[keep], ring[keep]]).astype(np.float32)
 
     def staged(self, frames, stage_dir, threads: int = 32, log=print) -> "KittiRawSequence":
-        """The same drive with these frames' images and scans (and the calibration) copied to stage_dir/<drive> with
-        parallel readers: /kaggle/input is slow per file."""
+        """The same drive with these frames' images and scans, the calibration and every OXTS file (poses need the
+        whole path) copied to stage_dir/<drive> with parallel readers: /kaggle/input is slow per file."""
         from ..utils.staging import parallel_copy
 
         dst = Path(stage_dir) / self.sequence
-        jobs = [(self.paths["calibration"] / name, dst / name) for name in CALIB_FILES]
+        names = CALIB_FILES + ((IMU_CALIB,) if (self.paths["calibration"] / IMU_CALIB).is_file() else ())
+        jobs = [(self.paths["calibration"] / name, dst / name) for name in names]
+        jobs += [(p, dst / "oxts" / "data" / p.name) for p in sorted(self.paths["oxts"].glob("*.txt"))]
         per_frame = (("images", f"image_{self.cam:02d}", ".png"), ("scans", "velodyne_points", ".bin"))
         for f in sorted({int(f) for f in frames}):
             for key, folder, suffix in per_frame:

@@ -1,6 +1,6 @@
 """KITTI raw drives for demos: the camera matches the devkit's projection, the loader reads a drive in place (frames,
 images, scans with rings, calibration in the date folder), the finder and staging work, and a narrower image's padding
-columns never count as image."""
+columns never count as image. OXTS poses follow the devkit's conversion, and the lane teacher runs on a raw drive."""
 import numpy as np
 import pytest
 from PIL import Image
@@ -119,3 +119,78 @@ def test_a_narrower_images_padding_columns_never_count_as_image(tmp_path):
     u = (g_all[..., 0] + 1) * IMAGE_W / 2 - 0.5
     padding = ok_all & ((u < first - 0.5) | (u >= end - 0.5))
     assert padding.any() and not ok[padding].any() and (ok == (ok_all & ~padding)).all()
+
+
+# ---- OXTS poses and the lane teacher on a raw drive ----------------------------------------------------------------
+
+LAT0, LON0 = 49.0, 8.4
+METRE_LON = 1.0 / (np.cos(np.radians(LAT0)) * 6378137.0 * np.pi / 180)     # degrees of longitude per metre east
+
+
+def oxts_row(lon=LON0, lat=LAT0, alt=0.0, yaw=0.0):
+    return [lat, lon, alt, 0.0, 0.0, yaw] + [0.0] * 24                    # the 30 OXTS values; poses use the first 6
+
+
+def test_oxts_poses_follow_the_devkit_conversion():
+    from ocgf.datasets.kitti_raw import oxts_poses
+    T = oxts_poses(np.array([oxts_row(), oxts_row(lon=LON0 + 10 * METRE_LON, alt=2.0),
+                             oxts_row(yaw=np.pi / 2)]))
+    assert np.allclose(T[0], np.eye(4))                                   # the first pose is the origin
+    assert np.allclose(T[1][:3, 3], [10.0, 0.0, 2.0], atol=1e-6) and np.allclose(T[1][:3, :3], np.eye(3))
+    assert np.allclose(T[2][:3, :3] @ [1, 0, 0], [0, 1, 0], atol=1e-12)    # yaw 90 deg: forward points north (+y)
+
+
+def write_imu_calib(folder, T=(0.0, 0.0, 0.0)):
+    (folder / "calib_imu_to_velo.txt").write_text("calib_time: 25-May-2012 16:47:16\n" + _line("R", np.eye(3).ravel())
+                                                 + _line("T", T))
+
+
+def test_poses_are_the_imu_poses_through_the_imu_to_velodyne_calibration(tmp_path):
+    drive = make_drive(tmp_path, frames=(0, 1), scans=(0, 1))
+    write_imu_calib(drive.parent, T=(-0.8, 0.3, -0.8))                   # IMU -> Velodyne: the IMU sits below, behind
+    (drive / "oxts" / "data").mkdir(parents=True)
+    for f, lon in ((0, LON0), (1, LON0 + 5 * METRE_LON)):
+        (drive / "oxts" / "data" / f"{f:010d}.txt").write_text(" ".join(map(str, oxts_row(lon=lon))))
+    seq = KittiRawSequence(drive)
+    assert seq.posed_frames().tolist() == [0, 1] and seq.scan_frames() == [0, 1]
+    assert np.allclose(seq.T_world_lidar(0)[:3, 3], [0.8, -0.3, 0.8])    # the Velodyne in the first IMU frame
+    assert np.allclose(seq.T_world_lidar(1)[:3, 3] - seq.T_world_lidar(0)[:3, 3], [5.0, 0.0, 0.0], atol=1e-6)
+    with pytest.raises(KeyError):
+        seq.T_world_lidar(7)
+
+
+def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
+    """The synthetic road of test_lane_teacher as a KITTI raw drive (1 m per frame east), labelled through
+    run_lane_teacher.py --kitti-raw with staging, as notebook 10 runs it."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_lane_teacher
+    from test_lane_teacher import LINE_Y, FakeDrive
+    from ocgf.teachers.lane.label import LANE_GRID, load_result
+
+    fake = FakeDrive(n=110)
+    fake.gain[:] = 1.0                       # rings recovered from this synthetic point order do not match its rings
+    drive = make_drive(tmp_path / "input", frames=(), scans=())
+    write_imu_calib(drive.parent)
+    for sub in ("oxts", "velodyne_points", "image_02"):
+        (drive / sub / "data").mkdir(parents=True, exist_ok=True)
+    black = Image.fromarray(np.zeros((H, W, 3), np.uint8))
+    for f in range(fake.n):
+        (drive / "oxts" / "data" / f"{f:010d}.txt").write_text(" ".join(map(str, oxts_row(lon=LON0 + f * METRE_LON))))
+        fake.points(f)[:, :4].astype(np.float32).tofile(drive / "velodyne_points" / "data" / f"{f:010d}.bin")
+        black.save(drive / "image_02" / "data" / f"{f:010d}.png")
+    out = tmp_path / "out"
+    run_lane_teacher.main(["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--out", str(out),
+                           "--frames", "30-30", "--qa", "1", "--stage-dir", str(tmp_path / "stage"), "--threads", "4"])
+    r = load_result(out / DRIVE / "0000000030.npz")
+    _, ys = LANE_GRID.centers()
+    xs, _ = LANE_GRID.centers()
+    near = (xs > 5) & (xs < 40)
+    line = np.abs(ys + LINE_Y) <= LANE_GRID.res / 2 + 1e-9
+    on_line = r["paint"][np.ix_(near, line)].astype(np.float32).max(1)       # NaN: a cell ignored as uncertain
+    assert r["status"] == "ok" and np.isfinite(on_line).mean() > 0.9 and np.nanmedian(on_line) > 0.8
+    assert r["ego_status"] == "ok" and (out / DRIVE / "qa" / "0000000030.png").exists()
+    import json
+    m = json.loads((out / DRIVE / "manifest.json").read_text())
+    assert m["dataset"] == "kitti_raw" and m["poses"] == "oxts" and m["frames"] == 1
