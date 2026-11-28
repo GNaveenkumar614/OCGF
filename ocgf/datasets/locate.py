@@ -128,6 +128,21 @@ def find_outputs(root, sequence: str, key: str, value: str) -> list[Path]:
     return found
 
 
+def list_outputs(root, key: str, value: str) -> list[Path]:
+    """Every folder under root whose manifest.json has manifest[key] == value, whatever its name (e.g. all the lane
+    teacher's outputs, to say which drives are attached when the one asked for is not)."""
+    found = []
+    for here, dirnames, filenames in _pruned_walk(root):
+        if "manifest.json" in filenames:
+            try:
+                if json.loads((here / "manifest.json").read_text()).get(key) == value:
+                    found.append(here)
+                    dirnames[:] = []
+            except (OSError, ValueError):
+                pass
+    return found
+
+
 KITTI_RAW_FOLDERS = ("image_00", "image_01", "image_02", "image_03", "velodyne_points", "oxts")
 
 

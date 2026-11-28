@@ -159,3 +159,21 @@ def test_the_image_target_takes_each_pixels_ground_cell():
     (u, v), = project(np.array([[15.0, -3.0, -1.73]]), cam)[0]
     assert target[int(v // 4), int(u // 4)] == 0.0                       # plain road
     assert np.isnan(target[0]).all()                                      # above the horizon: no ground cell
+
+
+def test_missing_lane_labels_name_the_lane_outputs_that_are_attached(tmp_path):
+    """Notebook 10's default run labels the KITTI raw drive 0042; training on drive 0000 must say so, not just fail."""
+    import json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import train_student
+    raw = tmp_path / "input" / "lane-run" / "lane_labels" / "2011_10_03_drive_0042_sync"
+    raw.mkdir(parents=True)
+    (raw / "manifest.json").write_text(json.dumps({"teacher": "lane", "sequence": raw.name}))
+    with pytest.raises(FileNotFoundError, match="2011_10_03_drive_0042_sync.*SOURCE = 'kitti360'"):
+        train_student.find_lane_dir(tmp_path / "input", "2013_05_28_drive_0000_sync")
+    ok = tmp_path / "input" / "lane-run" / "lane_labels" / "2013_05_28_drive_0000_sync"
+    ok.mkdir()
+    (ok / "manifest.json").write_text(json.dumps({"teacher": "lane", "sequence": ok.name}))
+    assert train_student.find_lane_dir(tmp_path / "input", "2013_05_28_drive_0000_sync") == ok

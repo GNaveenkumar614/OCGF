@@ -34,7 +34,7 @@ import torch
 
 from ocgf.datasets.bev_inputs import bev_inputs
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
-from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, prepared_drive
+from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, list_outputs, prepared_drive
 from ocgf.datasets.objects import read_object_file
 from ocgf.datasets.splits import from_ranges
 from ocgf.geometry.bev_grid import BEVGrid
@@ -77,8 +77,12 @@ def find_lane_dir(root: Path, sequence: str) -> Path:
     """The lane teacher's folder for the sequence under root: its manifest says so."""
     found = find_outputs(root, sequence, "teacher", "lane")
     if not found:
-        raise FileNotFoundError(f"no lane labels for {sequence} under {root}: attach the lane teacher's output "
-                                f"(notebook 10)")
+        others = [p.name for p in list_outputs(root, "teacher", "lane")]
+        raise FileNotFoundError(
+            f"no lane labels for {sequence} under {root}"
+            + (f" (lane teacher outputs attached: {', '.join(others)})" if others else " (no lane teacher output is "
+               "attached)") + f": run notebook 10 on this drive (SOURCE = 'kitti360', FRAMES = None) and attach its "
+            "output; KITTI raw outputs check the teacher but cannot train a KITTI-360 drive")
     return found[0]
 
 
@@ -186,6 +190,7 @@ def main(argv=None):
         seqs = [Kitti360Sequence(sequence=s, components=prepared_drive(args.input_root, s)) for s in args.sequence]
         for s in args.sequence:
             log(describe_prepared(args.input_root, s))
+    lane_dirs = {s.sequence: find_lane_dir(args.lane_labels, s.sequence) for s in seqs} if res.model.lanes else {}
     train_sets, val_sets, frames_info, object_files, lane_files = [], [], {}, {}, {}
     for seq in seqs:
         label_dir = find_label_dir(args.road_labels, seq.sequence)
@@ -224,7 +229,7 @@ def main(argv=None):
                        args.stage_dir / "road_labels" / seq.sequence if args.stage_dir else None, args.threads)
         lane_dir = None
         if res.model.lanes:
-            lane_dir = find_lane_dir(args.lane_labels, seq.sequence)
+            lane_dir = lane_dirs[seq.sequence]                # found before staging and records: fails fast
             have = [f for f in needed if (lane_dir / f"{f:010d}.npz").exists()]
             log(f"{seq.sequence}: lane labels from {lane_dir} for {len(have)} of {len(needed)} frames "
                 f"(the others get all-ignored lane targets)")
