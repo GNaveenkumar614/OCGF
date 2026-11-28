@@ -56,6 +56,8 @@ class LaneConfig:
     max_width: float = 5.0                 # ... wider lane is rejected (e.g. parking-bay lines across a whole street)
     max_gap: float = 10.0                  # m of path: boundaries missing over a shorter stretch (dashes) are bridged
     smooth_slices: int = 9                 # median over this many slices (about 2 m) removes single bad slices
+    min_lane_length: float = 5.0           # m of path: a shorter ego-lane stretch is dropped (the ends of a crossing
+                                           # marking made a 1 m "lane" on drive 0000, frame 7403)
     outside_margin: float = 1.5            # m beyond each boundary labelled "not ego lane"
 
     @classmethod

@@ -159,19 +159,13 @@ def test_poses_are_the_imu_poses_through_the_imu_to_velodyne_calibration(tmp_pat
         seq.T_world_lidar(7)
 
 
-def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
-    """The synthetic road of test_lane_teacher as a KITTI raw drive (1 m per frame east), labelled through
-    run_lane_teacher.py --kitti-raw with staging, as notebook 10 runs it."""
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-    import run_lane_teacher
-    from test_lane_teacher import LINE_Y, FakeDrive
-    from ocgf.teachers.lane.label import LANE_GRID, load_result
-
-    fake = FakeDrive(n=110)
+def lane_drive(root, n=110):
+    """The synthetic road of test_lane_teacher (two lane lines, 1 m per frame east) as a KITTI raw drive under root:
+    OXTS poses, scans, black images and the calibration."""
+    from test_lane_teacher import FakeDrive
+    fake = FakeDrive(n=n)
     fake.gain[:] = 1.0                       # rings recovered from this synthetic point order do not match its rings
-    drive = make_drive(tmp_path / "input", frames=(), scans=())
+    drive = make_drive(root, frames=(), scans=())
     write_imu_calib(drive.parent)
     for sub in ("oxts", "velodyne_points", "image_02"):
         (drive / sub / "data").mkdir(parents=True, exist_ok=True)
@@ -180,6 +174,20 @@ def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
         (drive / "oxts" / "data" / f"{f:010d}.txt").write_text(" ".join(map(str, oxts_row(lon=LON0 + f * METRE_LON))))
         fake.points(f)[:, :4].astype(np.float32).tofile(drive / "velodyne_points" / "data" / f"{f:010d}.bin")
         black.save(drive / "image_02" / "data" / f"{f:010d}.png")
+    return drive
+
+
+def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
+    """The synthetic road of test_lane_teacher as a KITTI raw drive (1 m per frame east), labelled through
+    run_lane_teacher.py --kitti-raw with staging, as notebook 10 runs it."""
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_lane_teacher
+    from test_lane_teacher import LINE_Y
+    from ocgf.teachers.lane.label import LANE_GRID, load_result
+
+    lane_drive(tmp_path / "input")
     out = tmp_path / "out"
     run_lane_teacher.main(["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--out", str(out),
                            "--frames", "30-30", "--qa", "1", "--stage-dir", str(tmp_path / "stage"), "--threads", "4"])
@@ -194,3 +202,68 @@ def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
     import json
     m = json.loads((out / DRIVE / "manifest.json").read_text())
     assert m["dataset"] == "kitti_raw" and m["poses"] == "oxts" and m["frames"] == 1
+
+
+def test_the_frame_index_and_a_distance_rule_split_come_from_the_oxts_poses(tmp_path):
+    from ocgf.datasets.splits import from_ranges, resolve_rule
+    seq = KittiRawSequence(lane_drive(tmp_path / "input", n=40))
+    idx = seq.index
+    assert idx["frame"].tolist() == list(range(40)) and idx["usable"].all()
+    assert np.allclose(idx["odometer_m"], np.arange(40.0), atol=1e-6)        # 1 m per frame
+    rule = {"name": "t", "sequence": DRIVE, "rule": {"kind": "distance", "fractions": [0.75, 0.25],
+                                                    "names": ["train", "val"], "buffer_m": 4.0, "revisit_m": 0.0}}
+    a, b = resolve_rule(rule, idx), resolve_rule(rule, KittiRawSequence(seq.drive).index)
+    assert a["splits"] == b["splits"] and a["sha256"] == b["sha256"]         # the same drive, the same frames
+    train, val = from_ranges(a["splits"]["train"]), from_ranges(a["splits"]["val"])
+    assert train.max() < 29.25 - 2 and val.min() > 29.25 + 2 and train.min() == 0 and val.max() == 39
+    assert resolve_rule({"name": "plain", "train": ["x"]}, idx) == {"name": "plain", "train": ["x"]}
+
+
+def test_lane_only_training_runs_on_a_raw_drive_without_road_labels(tmp_path):
+    """Notebook 07 with SOURCE = "kitti_raw": the lane teacher's labels on a KITTI raw drive, a distance-rule split and
+    an E0c checkpoint to start from; the records carry no road targets and the run records its resolved split."""
+    import json
+    import sys
+    from pathlib import Path
+    import torch
+    repo = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo / "scripts"))
+    import run_lane_teacher
+    import train_student
+    from ocgf.models.student import Student
+    from ocgf.training.experiment import load_config, resolve
+    from ocgf.training.targets import load_record
+    from ocgf.training.train import trainable_state
+
+    lane_drive(tmp_path / "input")
+    labels = tmp_path / "lanes"
+    for frames in ("30-31", "95-95"):
+        run_lane_teacher.main(["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--out", str(labels),
+                               "--frames", frames, "--all-frames", "--qa", "0"])
+    cfg = load_config(repo / "configs" / "student" / "e0_concat.yaml")
+    cfg["model"]["backbone"] = "stub"
+    (tmp_path / "e0" / "ckpt").mkdir(parents=True)
+    torch.manual_seed(0)
+    torch.save({"model": trainable_state(Student(resolve(cfg).model)), "epoch": 0, "epochs": 1},
+               tmp_path / "e0" / "ckpt" / "last.pt")
+    split = tmp_path / "split.json"
+    split.write_text(json.dumps({"name": "raw_test", "sequence": DRIVE, "rule": {
+        "kind": "distance", "fractions": [0.8, 0.2], "names": ["train", "val"], "buffer_m": 10.0, "revisit_m": 0.0}}))
+    common = ["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--lane-labels", str(labels),
+              "--split", str(split), "--records", str(tmp_path / "records"), "--backbone", "stub", "--workers", "0",
+              "--batch-size", "1", "--device", "cpu"]
+    with pytest.raises(SystemExit, match="lane path only"):          # KITTI raw never trains the free-space model
+        train_student.main(["--config", str(repo / "configs" / "student" / "l1_lanes.yaml"), "--out",
+                            str(tmp_path / "refused"), *common])
+    out = tmp_path / "run"
+    train_student.main(["--config", str(repo / "configs" / "student" / "l1_lanes_frozen.yaml"), "--out", str(out),
+                        "--init-from", str(tmp_path / "e0"), "--smoke", "2", "--stage-dir", str(tmp_path / "stage"),
+                        "--threads", "4", *common])
+    m = json.loads((out / "manifest.json").read_text())
+    assert m["dataset"] == "kitti_raw" and m["road_labels"] is None and m["frames"] == {DRIVE: {"train": 2, "val": 1}}
+    assert m["split_resolved"]["splits"]["val"] == [[93, 109]] and len(m["split_resolved"]["sha256"]) == 64
+    rec_dir = tmp_path / "records" / DRIVE
+    assert json.loads((rec_dir / "config.json").read_text())["road_labels"] is None
+    rec = load_record(rec_dir / "0000000030.npz")
+    assert np.isnan(rec["road_t"]).all() and not (rec["occ_t"] == 0).any()   # no road targets, so no negatives
+    assert (out / "ckpt" / "last.pt").exists()

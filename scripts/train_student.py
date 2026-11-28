@@ -12,6 +12,10 @@
         --sequence 2013_05_28_drive_0000_sync --road-labels /kaggle/input --lane-labels /kaggle/input \
         --init-from /kaggle/input/ocgf-runs-e0-s0/e0_concat_s0 --split configs/splits/kitti360_d0000_dev_v1.json \
         --records /kaggle/temp/bev_records --stage-dir /kaggle/temp/stage --out /kaggle/working/runs/l1_lanes_s0
+    python scripts/train_student.py --config configs/student/l1_lanes_frozen.yaml --kitti-raw /kaggle/input \
+        --sequence 2011_10_03_drive_0042_sync --lane-labels /kaggle/input \
+        --init-from /kaggle/input/ocgf-runs-e0-s0/dev_e0_concat_s0 --split configs/splits/kitti_raw_0042_lanes_v1.json \
+        --records /kaggle/temp/bev_records --stage-dir /kaggle/temp/stage --out /kaggle/working/runs/l1_lanes_0042_s0
 
 Frames: the road-labelled frames in the split's train part (and its val part, for a loss against the teachers' labels
 that only shows convergence). The split is frame-level for one drive (kitti360_d0000_dev_v1: starter phase, debugging
@@ -21,7 +25,11 @@ holds one configuration only (inputs, targets, object file). With objects (the c
 manifest.json (resolved config, seed, git commit, frames, object file) to --out; the same command again resumes.
 Lanes (branch lanes/v1, `model.lanes: true`): --lane-labels is searched for each drive's lane teacher output (frames
 it did not label get all-ignored lane targets); with `model.lanes_only_training`, --init-from names a trained road run
-whose weights start the model, and only the lane path trains.
+whose weights start the model, and only the lane path trains. A lane-only run takes its frames from the lane teacher's
+labels; road labels are optional there (without them the records carry no road targets: the road model is frozen).
+KITTI raw drives (--kitti-raw, read in place, OXTS poses) train the lane path only (lanes_only_training, no objects;
+decided 2026-11-28): the free-space model never trains on KITTI raw. A split given as a rule (kitti_raw_0042_lanes_v1)
+is resolved on the drive's frame index; the frames and their sha256 go to train.log and manifest.json.
 """
 import argparse
 import json
@@ -34,9 +42,11 @@ import torch
 
 from ocgf.datasets.bev_inputs import bev_inputs
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
-from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, list_outputs, prepared_drive
+from ocgf.datasets.kitti_raw import KittiRawSequence
+from ocgf.datasets.locate import (describe_prepared, find_kitti_raw, find_object_file, find_outputs, list_outputs,
+                                  prepared_drive)
 from ocgf.datasets.objects import read_object_file
-from ocgf.datasets.splits import from_ranges
+from ocgf.datasets.splits import from_ranges, resolve_rule
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.models.student import LANE_PREFIX, Student
 from ocgf.training.data import StudentFrames, previous_frames
@@ -81,9 +91,14 @@ def find_lane_dir(root: Path, sequence: str) -> Path:
         raise FileNotFoundError(
             f"no lane labels for {sequence} under {root}"
             + (f" (lane teacher outputs attached: {', '.join(others)})" if others else " (no lane teacher output is "
-               "attached)") + f": run notebook 10 on this drive (SOURCE = 'kitti360', FRAMES = None) and attach its "
-            "output; KITTI raw outputs check the teacher but cannot train a KITTI-360 drive")
+               "attached)") + ": run notebook 10 on this drive (SOURCE = 'kitti360' for a KITTI-360 drive, "
+            "'kitti_raw' for a KITTI raw one) and attach its output; each drive trains on its own labels only")
     return found[0]
+
+
+def lane_frames(lane_dir: Path) -> np.ndarray:
+    """Frames the lane teacher labelled (one <frame>.npz each), sorted."""
+    return np.array(sorted(int(f.stem) for f in lane_dir.glob("*.npz")), np.int64)
 
 
 def object_source(path: Path) -> dict:
@@ -92,15 +107,18 @@ def object_source(path: Path) -> dict:
     return {"file": str(path), **{k: m.get(k) for k in ("checkpoint_sha256", "epoch", "detections_sha256", "min_score")}}
 
 
-def ensure_records(seq, frames, label_dir: Path, rec_dir: Path, res, objects, obj_src, log, stage_dir: Path | None = None,
-                   threads: int = 32) -> None:
+def ensure_records(seq, frames, label_dir: Path | None, rec_dir: Path, res, objects, obj_src, log,
+                   stage_dir: Path | None = None, threads: int = 32) -> None:
     """Build the BEV record of every frame that has none; refuse records built with another configuration. With
     stage_dir, the road labels are copied there first with parallel readers (read one by one from /kaggle/input they
-    took about 1 s each)."""
+    took about 1 s each). label_dir None (a lane-only run without road labels): no road targets (all NaN), so no
+    occupancy negatives either; the records' config says so, and such records never mix with road-labelled ones."""
     rec_dir.mkdir(parents=True, exist_ok=True)
     uses_boxes = res.inputs.box_occluders or res.targets.box_targets
     want = {"bev_inputs": res.inputs.to_dict(), "targets": res.targets.to_dict(),
             "objects": obj_src if uses_boxes else None}
+    if label_dir is None:
+        want["road_labels"] = None
     cfg_file = rec_dir / "config.json"
     if cfg_file.exists():
         if json.loads(cfg_file.read_text()) != json.loads(json.dumps(want)):
@@ -110,16 +128,21 @@ def ensure_records(seq, frames, label_dir: Path, rec_dir: Path, res, objects, ob
     todo = [f for f in frames if not (rec_dir / f"{f:010d}.npz").exists()]
     if not todo:
         return
-    if stage_dir is not None:
+    if stage_dir is not None and label_dir is not None:
         log(f"{seq.sequence}: staging {len(todo)} road labels to {stage_dir}")
         parallel_copy([(label_dir / f"{f:010d}.npz", stage_dir / f"{f:010d}.npz") for f in todo], threads, log, every=500)
         label_dir = stage_dir
     grid, t0 = BEVGrid(), time.time()
-    log(f"{seq.sequence}: building {len(todo)} BEV records in {rec_dir}")
+    log(f"{seq.sequence}: building {len(todo)} BEV records in {rec_dir}"
+        + (" (no road labels: no road targets)" if label_dir is None else ""))
     for k, f in enumerate(todo, start=1):
         points = seq.points(f)
         objs = objects.get(f) if objects is not None else None
-        label, scores, _ = read_road_label(label_dir / f"{f:010d}.npz")
+        if label_dir is None:
+            label = np.full((seq.camera.height, seq.camera.width), np.nan, np.float32)
+            scores = np.full(len(points), np.nan, np.float32)
+        else:
+            label, scores, _ = read_road_label(label_dir / f"{f:010d}.npz")
         inp = bev_inputs(points, seq.camera, grid, res.inputs, objs)
         save_record(rec_dir / f"{f:010d}.npz", inp, build_targets(inp, label, scores, points, seq.camera, grid,
                                                                     res.targets, res.inputs.ground_band, objs))
@@ -133,8 +156,10 @@ def main(argv=None):
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--dataset-map", type=Path)
     src.add_argument("--input-root", type=Path)
-    p.add_argument("--sequence", nargs="+", help="with --input-root: the training drives")
-    p.add_argument("--road-labels", type=Path, required=True)
+    src.add_argument("--kitti-raw", type=Path, help="lane-only training: a KITTI raw drive folder, or a folder to "
+                                                    "search for --sequence")
+    p.add_argument("--sequence", nargs="+", help="with --input-root: the training drives; with --kitti-raw: one drive")
+    p.add_argument("--road-labels", type=Path, help="the road teacher's output (optional for lane-only training)")
     p.add_argument("--objects", type=Path, help="where to find <sequence>.jsonl MTrans object files")
     p.add_argument("--split", type=Path, required=True)
     p.add_argument("--records", type=Path, required=True, help="BEV records folder, shared between runs")
@@ -171,6 +196,16 @@ def main(argv=None):
         sys.exit(f"the config uses objects {res.switches}: pass --objects (where the MTrans object files are)")
     if res.model.lanes and args.lane_labels is None:
         sys.exit("the config has the lane path: pass --lane-labels (the lane teacher's output, notebook 10)")
+    lanes_only = res.model.lanes_only_training
+    if args.kitti_raw and not lanes_only:
+        sys.exit("KITTI raw drives train the lane path only (a lanes_only_training config such as l1_lanes_frozen): "
+                 "the free-space model never trains on KITTI raw")
+    if args.road_labels is None and not lanes_only:
+        sys.exit("pass --road-labels (the road teacher's output); only lane-only training goes without")
+    if args.kitti_raw and (res.uses_objects or res.model.objects):
+        sys.exit("KITTI raw drives have no MTrans objects: take a config without objects")
+    if args.kitti_raw and (not args.sequence or len(args.sequence) != 1):
+        sys.exit("--kitti-raw takes one drive: --sequence <drive>, e.g. 2011_10_03_drive_0042_sync")
     own_ckpt = (args.out / "ckpt" / "last.pt").exists()
     if res.model.lanes_only_training and args.init_from is None and not own_ckpt:
         sys.exit("lanes_only_training starts from a trained road model: pass --init-from <run folder>")
@@ -184,17 +219,36 @@ def main(argv=None):
         log(f"weights from {args.init_from} (epoch {init['epoch']} of {init['epochs']}); the lane path starts fresh")
 
     split = json.loads(args.split.read_text())
-    if args.dataset_map:
+    if args.kitti_raw:
+        drive = find_kitti_raw(args.kitti_raw, args.sequence[0])
+        if drive is None:
+            sys.exit(f"no KITTI raw drive {args.sequence[0]} under {args.kitti_raw} (a drive folder holds "
+                     "velodyne_points/)")
+        seqs = [KittiRawSequence(drive)]
+        log(f"KITTI raw drive {drive}: camera image_02, OXTS poses; lane path only")
+    elif args.dataset_map:
         seqs = [Kitti360Sequence(args.dataset_map)]
     else:
         seqs = [Kitti360Sequence(sequence=s, components=prepared_drive(args.input_root, s)) for s in args.sequence]
         for s in args.sequence:
             log(describe_prepared(args.input_root, s))
+    if "rule" in split:
+        on = [s for s in seqs if s.sequence == split.get("sequence")]
+        if not on:
+            sys.exit(f"split {split.get('name')} is a rule on drive {split.get('sequence')}, which is not trained here")
+        split = resolve_rule(split, on[0].index)
+        log(f"split {split['name']} resolved on {on[0].sequence}: {split['report']['counts']} frames, "
+            f"odometer {split['report']['odometer_m']} m; sha256 {split['sha256']}; ranges {split['splits']}")
     lane_dirs = {s.sequence: find_lane_dir(args.lane_labels, s.sequence) for s in seqs} if res.model.lanes else {}
     train_sets, val_sets, frames_info, object_files, lane_files = [], [], {}, {}, {}
     for seq in seqs:
-        label_dir = find_label_dir(args.road_labels, seq.sequence)
-        labelled = np.array(sorted(int(f.stem) for f in label_dir.glob("*.npz")), np.int64)
+        label_dir = find_label_dir(args.road_labels, seq.sequence) if args.road_labels else None
+        if lanes_only:                                    # the lane teacher's frames (and the road teacher's, if given)
+            labelled = lane_frames(lane_dirs[seq.sequence])
+            if label_dir is not None:
+                labelled = labelled[np.isin(labelled, [int(f.stem) for f in label_dir.glob("*.npz")])]
+        else:
+            labelled = np.array(sorted(int(f.stem) for f in label_dir.glob("*.npz")), np.int64)
         parts = {}
         for part in ("train", "val"):
             allowed = split_frames(split, seq.sequence, part)
@@ -220,7 +274,9 @@ def main(argv=None):
                 f"{with_objects:.0%} of the frames have detections")
             if with_objects < 0.5:
                 log("  WARNING: under half the frames have detections: was the detector run on these frames?")
-        if args.stage_dir:
+        if args.stage_dir and isinstance(seq, KittiRawSequence):
+            seq = seq.staged(needed, args.stage_dir, args.threads, log)
+        elif args.stage_dir:
             keep = {k: v for k, v in seq.paths.items() if k != "semantics2d"}
             staged = stage_drive(keep, needed, args.stage_dir / seq.sequence, args.threads, log)
             seq = Kitti360Sequence(sequence=seq.sequence, components=staged)
@@ -243,7 +299,8 @@ def main(argv=None):
         model_objects = objects if res.model.objects else None
         for part, sets in (("train", train_sets), ("val", val_sets)):
             if len(parts[part]):
-                prev = previous_frames(seq, parts[part], parts[part]) if res.loss.temporal else None
+                # lane-only: the temporal term acts on the frozen road head, so its frame pairs are left out
+                prev = previous_frames(seq, parts[part], parts[part]) if res.loss.temporal and not lanes_only else None
                 if prev is not None:
                     log(f"{seq.sequence} {part}: {len(prev)} of {len(parts[part])} frames paired with an earlier frame "
                         f"(temporal consistency)")
@@ -251,13 +308,17 @@ def main(argv=None):
                                           obj_cfg=res.objects, prev=prev, lanes=res.model.lanes, lane_dir=lane_dir))
     log(f"frames per drive: {frames_info}")
     if not train_sets:
-        sys.exit("no training frames: check --split, --road-labels and --sequence")
+        sys.exit("no training frames: check --split, --road-labels (or the lane labels) and --sequence")
     train_set = torch.utils.data.ConcatDataset(train_sets)
     val_set = torch.utils.data.ConcatDataset(val_sets) if val_sets else None
 
     run = {"config": cfg, "seed": seed, "frames": frames_info, "split": split.get("name"),
-           "road_labels": str(args.road_labels), "records": str(args.records), "object_files": object_files,
-           "lane_labels": lane_files or None, "init_from": str(args.init_from) if args.init_from else None}
+           "road_labels": str(args.road_labels) if args.road_labels else None, "records": str(args.records),
+           "object_files": object_files, "lane_labels": lane_files or None,
+           "init_from": str(args.init_from) if args.init_from else None,
+           "dataset": "kitti_raw" if args.kitti_raw else "kitti360"}
+    if "rule" in split:
+        run["split_resolved"] = {k: split[k] for k in ("sha256", "splits", "report")}
     write_manifest(args.out / "manifest.json", kind="student_run", **run)
     result = train(model, train_set, val_set, res.train, res.loss, args.out, args.device, seed, args.smoke, run, log)
     write_manifest(args.out / "manifest.json", kind="student_run", result=result, **run)

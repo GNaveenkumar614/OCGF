@@ -10,6 +10,9 @@ Starter phase (one drive, kitti360_d0000_dev_v1, debugging only): distance_split
 consecutive train | val | test stretches by odometer (default 70/15/15 of the usable distance). Frames within buffer_m/2
 of a cut are dropped, so neighbouring splits are at least buffer_m apart along the route. Val/test frames closer than
 revisit_m (world x/y) to any train frame are dropped too, which catches route revisits.
+
+Lanes (branch lanes/v1, kitti_raw_0042_lanes_v1): the same distance split, stored as a rule (resolve_rule) because the
+KITTI raw drive is not on the dev machine; it resolves on the drive's OXTS frame index at training time.
 """
 from __future__ import annotations
 
@@ -71,3 +74,20 @@ def distance_split(index: dict, fractions=(0.70, 0.15, 0.15), names=("train", "v
                        for n, f in splits.items() if len(f)},
     }
     return splits, report
+
+
+def resolve_rule(split: dict, index: dict) -> dict:
+    """A split file given as a rule on one drive, resolved on that drive's frame index into a frame-level split
+    ({"splits": {part: [[start, end], ...]}}), plus "sha256" (content_hash) and the rule's "report". A split without a
+    rule comes back unchanged. Rule {"kind": "distance", "fractions", "names", "buffer_m", "revisit_m"}: distance_split.
+    Used where the frame list cannot be frozen in advance (a KITTI raw drive that is not on the dev machine); the same
+    drive always resolves to the same frames, and the run's manifest keeps them."""
+    rule = split.get("rule")
+    if rule is None:
+        return split
+    if rule.get("kind") != "distance":
+        raise ValueError(f"split {split.get('name')}: unknown rule kind {rule.get('kind')!r}")
+    parts, report = distance_split(index, tuple(rule["fractions"]), tuple(rule["names"]),
+                                   float(rule.get("buffer_m", 100.0)), float(rule.get("revisit_m", 50.0)))
+    return {**split, "splits": {k: to_ranges(v) for k, v in parts.items()}, "sha256": content_hash(parts),
+            "report": report}

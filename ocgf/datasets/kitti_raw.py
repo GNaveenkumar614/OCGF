@@ -1,4 +1,5 @@
-"""KITTI raw drives (e.g. 2011_10_03/2011_10_03_drive_0042_sync), read in place for inference demos.
+"""KITTI raw drives (e.g. 2011_10_03/2011_10_03_drive_0042_sync), read in place: inference demos, the lane teacher,
+and lane-only training of the lane path (never the free-space model; decided 2026-11-28).
 
 Layout: <drive>/image_0c/data/<frame:010d>.png and <drive>/velodyne_points/data/<frame:010d>.bin, the calibration
 (calib_cam_to_cam.txt, calib_velo_to_cam.txt) in the date folder above the drive or in the drive folder. The left
@@ -96,6 +97,18 @@ class KittiRawSequence:
         if frame not in self._T_world_imu:
             raise KeyError(f"{self.fid(frame)} has no OXTS pose")
         return self._T_world_imu[frame] @ self.T_pose_lidar
+
+    @cached_property
+    def index(self) -> dict[str, np.ndarray]:
+        """A frame index like a prepared KITTI-360 drive's, over the frames with an OXTS pose: frame, usable (image
+        and scan stored too), odometer_m (distance driven, from the poses), x_world, y_world. Distance-based splits
+        (ocgf.datasets.splits) and frame pairing read it."""
+        posed = self.posed_frames()
+        usable = set(self.usable_frames().tolist())
+        xyz = np.array([self.T_world_lidar(int(f))[:3, 3] for f in posed]).reshape(-1, 3)
+        odo = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(xyz[:, :2], axis=0), axis=1))] if len(posed) else np.zeros(0)
+        return {"frame": posed, "usable": np.array([int(f) in usable for f in posed], bool), "odometer_m": odo,
+                "x_world": xyz[:, 0], "y_world": xyz[:, 1]}
 
     def scan_frames(self) -> list[int]:
         return sorted(int(p.stem) for p in self.paths["scans"].glob("*.bin"))

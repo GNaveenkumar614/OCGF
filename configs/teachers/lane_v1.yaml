@@ -41,4 +41,5 @@ min_width: 2.2
 max_width: 5.0
 max_gap: 10.0
 smooth_slices: 9
+min_lane_length: 5.0
 outside_margin: 1.5

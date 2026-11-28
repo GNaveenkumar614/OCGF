@@ -1,0 +1,6 @@
+{
+ "name": "kitti_raw_0042_lanes_v1",
+ "sequence": "2011_10_03_drive_0042_sync",
+ "rule": {"kind": "distance", "fractions": [0.8, 0.2], "names": ["train", "val"], "buffer_m": 100.0, "revisit_m": 50.0},
+ "note": "Lane path only (branch lanes/v1, decided 2026-11-28): KITTI raw drive 0042 (highway, OXTS poses) cut by distance driven into train (first 80 %) and val (last 20 %), 100 m apart, val frames within 50 m of a train frame dropped. Resolved on the drive's frame index at training time (ocgf.datasets.splits.resolve_rule); the run's manifest keeps the frames and their sha256. One drive: lane results from it are proof-of-concept numbers, and they are agreement with the lane teacher, not accuracy."
+}

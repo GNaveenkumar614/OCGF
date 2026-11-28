@@ -241,3 +241,34 @@ def test_parked_cars_bound_the_lane_and_passing_traffic_does_not():
 def test_an_unmarked_street_with_kerbs_gets_no_lane():
     r, *_ = _lane_on_street(FakeStreet(kerbs=(1.75, -1.75), centre_line=False))
     assert r["ego_status"] == "no_lines" and np.isnan(r["ego_lane"]).all()
+
+
+class ShortLines(FakeDrive):
+    """Both lines painted only over `length` metres of road (world x from 40 m), like the two ends of a crossing
+    marking: drive 0000, frame 7403, got a 1 m ego lane from such marks."""
+
+    def __init__(self, length=1.2, **kw):
+        super().__init__(**kw)
+        self.length = length
+
+    def paint_at(self, xw, yw):
+        lines = (np.abs(yw + LINE_Y) < LINE_HALF_WIDTH) | (np.abs(yw - LINE_Y) < LINE_HALF_WIDTH)
+        return lines & (xw >= 40.0) & (xw < 40.0 + self.length)
+
+
+def test_a_stretch_of_lane_shorter_than_min_lane_length_is_dropped():
+    from dataclasses import replace
+    stub = LaneTeacher(ShortLines(), replace(LaneConfig(), min_lane_length=0.0)).label_frame(30)
+    assert stub["ego_status"] == "ok"                                 # without the rule: a lane about 1 m long
+    r = LaneTeacher(ShortLines(), LaneConfig()).label_frame(30)
+    assert r["ego_status"] == "no_lines" and np.isnan(r["ego_lane"]).all()
+    assert (np.nan_to_num(r["paint"]) > 0.8).any()                    # the marks themselves stay paint
+    long = LaneTeacher(ShortLines(length=8.0), LaneConfig()).label_frame(30)
+    assert long["ego_status"] == "ok"
+
+
+def test_drop_short_runs_keeps_runs_of_at_least_min_len():
+    from ocgf.teachers.lane.ego_lane import drop_short_runs
+    m = np.array([1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1], bool)
+    assert drop_short_runs(m, 3).astype(int).tolist() == [0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 1, 1]
+    assert drop_short_runs(m, 1).tolist() == m.tolist() and not drop_short_runs(m, 5).any()

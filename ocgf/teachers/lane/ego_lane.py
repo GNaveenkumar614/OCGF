@@ -11,7 +11,8 @@ A side whose slice runs into unobserved cells first is unknown, and so is a slic
 obstacle. Paint boundaries missing over up to max_gap metres of path (the gaps of a dashed line) are bridged first, so
 a dash gap never falls back to a kerb behind it; a median over smooth_slices removes single bad slices; slices whose
 lane is narrower than min_width or wider than max_width are dropped, and with require_paint_side so are slices with no
-paint on either side: an unmarked carriageway is not split into lanes. Each remaining slice marks the cells between its
+paint on either side: an unmarked carriageway is not split into lanes. Stretches of lane shorter than min_lane_length
+are dropped (the two ends of a crossing marking are not a lane). Each remaining slice marks the cells between its
 boundaries as ego lane (1) and the cells up to outside_margin beyond them as not ego lane (0); every other cell is
 unknown. Each side's kind is kept (NONE, PAINT, KERB, OBSTACLE), so a consumer can keep paint-only lanes.
 """
@@ -123,6 +124,16 @@ def nan_median_filter(values: np.ndarray, size: int) -> np.ndarray:
     return np.where(np.isfinite(values), med, np.nan)
 
 
+def drop_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
+    """mask with every run of True shorter than min_len samples set to False."""
+    out = mask.copy()
+    edges = np.flatnonzero(np.diff(np.r_[0, mask.astype(np.int8), 0]))
+    for a, b in zip(edges[::2], edges[1::2]):
+        if b - a < min_len:
+            out[a:b] = False
+    return out
+
+
 def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen: np.ndarray, fine: BEVGrid,
              grid: BEVGrid, cfg: LaneConfig, height: np.ndarray | None = None, obstacle: np.ndarray | None = None,
              edge_grid: BEVGrid | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -152,7 +163,7 @@ def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen
         bridged = bridge_gaps(bounds[:, side], cfg.slice_step, cfg.max_gap)
         new = np.isfinite(bridged) & ~ok
         bounds[new, side], kinds[new, side] = bridged[new], kinds[last[new], side]
-    ok = np.isfinite(bounds).all(1)
+    ok = drop_short_runs(np.isfinite(bounds).all(1), int(np.ceil(cfg.min_lane_length / cfg.slice_step - 1e-9)))
     bounds[~ok], kinds[~ok] = np.nan, NONE
     slices = np.column_stack([samples, bounds, kinds.astype(np.float64)])
     good = np.isfinite(bounds).all(1)
