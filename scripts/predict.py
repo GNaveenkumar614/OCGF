@@ -14,7 +14,9 @@ have no MTrans detections yet, so they take runs without objects.
 The model sees only what it sees at inference: the image, the scan, the calibration (and, for object runs, the drive's
 MTrans detections from --objects). Nothing is read from the ground truth, so any drive and any frame works.
 Frames: the drive's stored usable frames, optionally within --frames A-B, every --every-th, at most --max-frames
-(the default demo: consecutive frames give a smooth video).
+(the default demo: consecutive frames give a smooth video). --split-part val (or test) keeps only the frames of that
+part of the split the run trained with, so a demo never shows training frames: the ranges resolved at training time
+(a rule split such as kitti_raw_0042_lanes_v1, from the run's manifest.json) or the split file the manifest names.
 
 Writes <out>/maps/<frame>.npz (float16 p_road, p_occ, p_unk; bool d_free = p_road >= t, p_occ < t, p_unk < t, as in
 the evaluation), <out>/frames/<frame>.png (the camera image with the predicted free road and occupancy drawn at
@@ -43,6 +45,7 @@ from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.kitti_raw import KittiRawSequence
 from ocgf.datasets.locate import describe_prepared, find_kitti_raw, find_object_file, prepared_drive
 from ocgf.datasets.objects import read_object_file
+from ocgf.datasets.splits import from_ranges
 from ocgf.datasets.student_sample import IMAGE_H, IMAGE_W
 from ocgf.evaluation.perturb import parse_spec
 from ocgf.geometry.bev_grid import BEVGrid
@@ -59,6 +62,39 @@ LANE_HEADS = ("lane", "ego")                     # extra outputs of a lane model
 # the LiDAR view's virtual camera (LiDAR frame, m): 12 m behind and 15 m above the LiDAR, looking at the road 14 m ahead
 CHASE_EYE, CHASE_TARGET, CHASE_FOCAL, CHASE_SIZE = (-12.0, 0.0, 15.0), (14.0, 0.0, -1.73), 700.0, (1600, 720)
 GROUND_M = 0.3                                   # points this close to z_g are ground (as the occluder floor of 0.3 m)
+SPLITS_DIR = Path(__file__).resolve().parents[1] / "configs" / "splits"
+
+
+def run_split_frames(run: Path, sequence: str, part: str, splits_dir: Path | None = None) -> np.ndarray | None:
+    """The frames of `sequence` in `part` of the split the run trained with (--split-part); None: the whole drive.
+
+    A rule split (resolved on the drive at training time) is read from the run's manifest.json; any other split from
+    the split file the manifest names. Stops when the drive is not in that part: a demo must not fall back to every
+    frame, training frames included."""
+    path = run / "manifest.json"
+    if not path.exists():
+        raise SystemExit(f"--split-part: {path} is missing (every train_student output folder has one)")
+    m = json.loads(path.read_text())
+    name, resolved = m.get("split"), m.get("split_resolved")
+    splits_dir = splits_dir or SPLITS_DIR
+    split_file = splits_dir / f"{name}.json"
+    if not name or not split_file.exists():
+        raise SystemExit(f"--split-part: the run's split {name!r} is not in {splits_dir}")
+    split = json.loads(split_file.read_text())
+    if "rule" in split:
+        if not resolved:
+            raise SystemExit(f"--split-part: split {name} is a rule and the run's manifest has no resolved frames "
+                             "(trained before 2026-11-28?): pass --frames with the val range from its train.log")
+        split = {**split, "splits": resolved["splits"]}
+    if "splits" in split:                                      # frame-level split of one drive
+        if split.get("sequence") != sequence or part not in split["splits"]:
+            raise SystemExit(f"--split-part: drive {sequence} has no '{part}' part in split {name} "
+                             f"(it splits {split.get('sequence')} into {sorted(split['splits'])})")
+        return from_ranges(split["splits"][part])
+    if sequence not in split.get(part, []):                    # drive-level split
+        raise SystemExit(f"--split-part: drive {sequence} is not in the '{part}' part of split {name} "
+                         f"({split.get(part)})")
+    return None
 
 
 def d_free(probs: dict, t: float = 0.5) -> np.ndarray:
@@ -282,6 +318,7 @@ def main(argv=None):
     src.add_argument("--kitti-raw", type=Path, help="a KITTI raw drive folder, or a folder to search for --sequence")
     p.add_argument("--sequence")
     p.add_argument("--frames", help="A-B: only frames in this range")
+    p.add_argument("--split-part", help="only the frames of this part (val, test) of the split the run trained with")
     p.add_argument("--every", type=int, default=1, help="take every n-th stored frame")
     p.add_argument("--max-frames", type=int, default=300)
     p.add_argument("--objects", type=Path, help="where to find the drive's object file (object runs only)")
@@ -321,6 +358,12 @@ def main(argv=None):
         print(describe_prepared(args.input_root, args.sequence), flush=True)
 
     frames = seq.usable_frames()
+    if args.split_part:
+        allowed = run_split_frames(args.run, seq.sequence, args.split_part)
+        if allowed is not None:
+            frames = frames[np.isin(frames, allowed)]
+        print(f"split part {args.split_part}: {len(frames)} usable frames of {seq.sequence}"
+              + (f" ({frames[0]}..{frames[-1]})" if len(frames) else ""), flush=True)
     if args.frames:
         lo, hi = (int(v) for v in args.frames.split("-"))
         frames = frames[(frames >= lo) & (frames <= hi)]
@@ -384,7 +427,7 @@ def main(argv=None):
     write_manifest(args.out / "manifest.json", kind="student_predictions", run=str(args.run), mode=model_cfg.mode,
                    checkpoint_epoch=int(ckpt["epoch"]), dataset=seq.fid(frames[0]).split("/")[0],
                    sequence=seq.sequence, frames=[frames[0], frames[-1], len(frames)],
-                   every=args.every, perturbation=args.perturb, mean_free_share=round(float(np.mean(shares)), 4),
+                   every=args.every, split_part=args.split_part, perturbation=args.perturb, mean_free_share=round(float(np.mean(shares)), 4),
                    videos=videos, note="no ground truth used")
     print(f"done: {len(frames)} frames -> {args.out}; mean share of the grid called free {np.mean(shares):.3f}"
           + (f"; videos {videos}" if videos else ""))

@@ -84,3 +84,42 @@ def test_the_lidar_view_is_drawn(tmp_path):
     probs = {k: rng.uniform(0, 1, grid.shape) for k in ("road", "occ", "unk")}
     predict.draw_lidar_frame(tmp_path / "f.png", "test", probs, xyz, height, cell, grid, (0.0, 0.0, -1.73))
     assert (tmp_path / "f.png").stat().st_size > 10000
+
+
+def _run_with_split(tmp_path, split: dict, resolved=None):
+    import json
+    splits_dir, run = tmp_path / "splits", tmp_path / "run"
+    splits_dir.mkdir(parents=True)
+    run.mkdir(parents=True)
+    (splits_dir / f"{split['name']}.json").write_text(json.dumps(split))
+    m = {"split": split["name"], **({"split_resolved": {"sha256": "x", "splits": resolved, "report": {}}}
+                                    if resolved else {})}
+    (run / "manifest.json").write_text(json.dumps(m))
+    return run, splits_dir
+
+
+def test_split_part_takes_a_rule_splits_frames_from_the_runs_manifest(tmp_path):
+    import pytest
+    rule = {"name": "raw_lanes", "sequence": "2011_10_03_drive_0042_sync", "rule": {"kind": "distance"}}
+    run, sd = _run_with_split(tmp_path, rule, {"train": [[0, 80]], "val": [[93, 109]]})
+    val = predict.run_split_frames(run, "2011_10_03_drive_0042_sync", "val", sd)
+    assert val.tolist() == list(range(93, 110))
+    with pytest.raises(SystemExit, match="no 'test' part"):
+        predict.run_split_frames(run, "2011_10_03_drive_0042_sync", "test", sd)
+    with pytest.raises(SystemExit, match="no 'val' part"):                     # another drive: never all its frames
+        predict.run_split_frames(run, "2013_05_28_drive_0000_sync", "val", sd)
+    run, sd = _run_with_split(tmp_path / "old", rule)                          # trained before the rule was resolved
+    with pytest.raises(SystemExit, match="no resolved frames"):
+        predict.run_split_frames(run, "2011_10_03_drive_0042_sync", "val", sd)
+
+
+def test_split_part_reads_a_frozen_split_file_named_by_the_run(tmp_path):
+    import pytest
+    frames = {"name": "dev", "sequence": "d0", "splits": {"train": [[0, 9]], "val": [[20, 24]], "test": [[40, 41]]}}
+    run, sd = _run_with_split(tmp_path, frames)
+    assert predict.run_split_frames(run, "d0", "test", sd).tolist() == [40, 41]
+    drives = {"name": "paper", "train": ["d0"], "val": ["d6"], "test": ["d9", "d10"]}
+    run, sd = _run_with_split(tmp_path / "paper", drives)
+    assert predict.run_split_frames(run, "d9", "test", sd) is None             # the whole test drive
+    with pytest.raises(SystemExit, match="not in the 'test' part"):
+        predict.run_split_frames(run, "d0", "test", sd)

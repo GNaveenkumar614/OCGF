@@ -219,10 +219,11 @@ def test_the_frame_index_and_a_distance_rule_split_come_from_the_oxts_poses(tmp_
     assert resolve_rule({"name": "plain", "train": ["x"]}, idx) == {"name": "plain", "train": ["x"]}
 
 
-def test_lane_only_training_runs_on_a_raw_drive_without_road_labels(tmp_path):
+def test_lane_only_training_runs_on_a_raw_drive_without_road_labels(tmp_path, monkeypatch):
     """Notebook 07 with SOURCE = "kitti_raw": the lane teacher's labels on a KITTI raw drive, a distance-rule split and
     an E0c checkpoint to start from; the records carry no road targets and the run records its resolved split."""
     import json
+    import shutil
     import sys
     from pathlib import Path
     import torch
@@ -267,3 +268,16 @@ def test_lane_only_training_runs_on_a_raw_drive_without_road_labels(tmp_path):
     rec = load_record(rec_dir / "0000000030.npz")
     assert np.isnan(rec["road_t"]).all() and not (rec["occ_t"] == 0).any()   # no road targets, so no negatives
     assert (out / "ckpt" / "last.pt").exists()
+
+    # the demo of the run on its val part only (the ranges resolved at training, read from its manifest)
+    import predict
+    (tmp_path / "splits").mkdir()
+    shutil.copy(split, tmp_path / "splits" / "raw_test.json")
+    monkeypatch.setattr(predict, "SPLITS_DIR", tmp_path / "splits")      # the repo's split files live in configs/splits
+    predict.main(["--run", str(out), "--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--split-part", "val",
+                  "--max-frames", "2", "--out", str(tmp_path / "demo"), "--backbone", "stub", "--workers", "0",
+                  "--batch-size", "2", "--device", "cpu"])
+    pm = json.loads((tmp_path / "demo" / "manifest.json").read_text())
+    assert pm["split_part"] == "val" and pm["frames"] == [93, 94, 2]
+    maps = np.load(tmp_path / "demo" / "maps" / "0000000093.npz")
+    assert {"p_lane", "p_ego", "c_free"} <= set(maps.files)
