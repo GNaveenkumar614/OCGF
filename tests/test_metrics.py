@@ -57,7 +57,7 @@ def test_calling_the_car_free_counts_exactly_its_cells_in_both_rates():
 def test_the_near_object_band_surrounds_object_boxes_not_walls():
     from ocgf.evaluation.metrics import regions
     g = gt_masks(street_layers())
-    near = regions(GRID, g["objects"], MetricConfig())["near_object_2m"]
+    near = regions(GRID, g, MetricConfig())["near_object_2m"]
     assert near[CAR].all() and near[GRID.index(25.5, 0.0)] and not near[GRID.index(27.0, 0.0)]
     assert not near[GRID.index(40.0, 8.1)]                              # beside the wall, far from any object
 
@@ -110,6 +110,91 @@ def test_bounded_aurc_and_matched_recall_reward_ranking_free_road_first():
     assert g["ffr_at_recall"]["0.6"] == 0 and r["ffr_at_recall"]["0.6"] > 0.1   # random: about the hazard share
     rc = g["risk_coverage"]
     assert all(a["free_recall"] <= b["free_recall"] for a, b in zip(rc, rc[1:])) and rc[-1]["free_recall"] == 1.0
+
+
+def new_layers():
+    """street_layers with the layers added on 2026-12-04: the car moves, the pedestrian stands; the car's shadow."""
+    layers = street_layers()
+    layers["moving"] = CAR.copy()
+    layers["object_shadow"] = (XS >= 24) & (np.abs(YS) < 1.5)
+    return layers
+
+
+def shifted(mask, cells):
+    return np.roll(mask, cells, axis=1)                              # sideways; the free road never reaches the border
+
+
+def test_edges_are_where_free_road_meets_something_else_never_the_grid_border():
+    from ocgf.evaluation.metrics import edge
+    assert not edge(np.ones(GRID.shape, bool)).any()
+    e = edge(XS < 30)
+    assert e.sum() == GRID.shape[1] and e[GRID.index(29.9, 0.0)] and not e[GRID.index(10.0, 19.9)]
+
+
+def test_boundary_f_is_one_within_the_tolerance_and_drops_beyond_it():
+    layers = street_layers()
+    g = gt_masks(layers)
+    res = {}
+    for cells in (0, 1, 2, 4):
+        probs = perfect(layers)
+        probs["road"], probs["occ"], probs["unk"] = shifted(g["free"], cells).astype(float), 0 * probs["occ"], 0 * probs["unk"]
+        ev = Evaluator()
+        frame = ev.add(probs, layers)
+        res[cells] = ev.result()["regions"]["all"]["boundary"]
+        assert frame["all"]["boundary_f"] == res[cells]["f"]
+    assert res[0] == {"precision": 1.0, "recall": 1.0, "f": 1.0}
+    assert res[1]["f"] == res[2]["f"] == 1.0                          # 0.25 m and 0.5 m off: within the tolerance
+    assert res[4]["f"] < 0.5                                          # 1 m off
+    assert MetricConfig().to_dict()["boundary_tol_m"] == 0.5
+
+
+def test_claiming_the_road_behind_the_car_costs_boundary_precision_and_shows_in_the_shadow_region():
+    layers = new_layers()
+    probs = perfect(layers)
+    behind = (XS >= 25) & (XS < 35) & (np.abs(YS) < 1)
+    probs["road"][behind], probs["unk"][behind] = 1.0, 0.0
+    ev = Evaluator()
+    ev.add(probs, layers)
+    r = ev.result()["regions"]
+    assert r["object_shadow"]["ffr_pred"] == 1.0                      # everything it calls free there is hidden
+    assert r["all"]["boundary"]["precision"] < 1.0                     # its edge now runs inside the shadow
+
+
+def test_near_object_band_splits_into_moving_and_static_objects():
+    from ocgf.evaluation.metrics import regions
+    g = gt_masks(new_layers())
+    reg = regions(GRID, g, MetricConfig())
+    ped = GRID.index(10.2, 3.2)
+    assert reg["near_moving_2m"][CAR].all() and not reg["near_moving_2m"][ped]
+    assert reg["near_static_2m"][ped] and not reg["near_static_2m"][CAR].any()
+    assert (reg["near_moving_2m"] | reg["near_static_2m"]).sum() == reg["near_object_2m"].sum()
+    layers = new_layers()
+    probs = perfect(layers)
+    probs["road"][CAR], probs["occ"][CAR] = 1.0, 0.0                   # misses the moving car
+    ev = Evaluator()
+    ev.add(probs, layers)
+    r = ev.result()["regions"]
+    assert r["near_moving_2m"]["ffr_pred"] > 0 and r["near_static_2m"]["ffr_pred"] == 0
+
+
+def test_single_sensor_cells_are_seen_by_exactly_one_sensor():
+    from ocgf.evaluation.metrics import regions
+    layers = street_layers()
+    one = regions(GRID, gt_masks(layers), MetricConfig())["single_sensor"]
+    assert one[GRID.index(4.5, 0.0)] and not one[GRID.index(10.0, 0.0)] and not one[GRID.index(30.0, 0.0)]
+    assert np.array_equal(one, layers["observed_lidar"] ^ layers["observed_cam"])
+
+
+def test_regions_of_the_later_layers_count_only_the_frames_that_have_them():
+    old, new = street_layers(), new_layers()
+    ev = Evaluator()
+    ev.add(perfect(old), old)
+    r = ev.result()["regions"]
+    assert "object_shadow" not in r and "near_moving_2m" not in r and r["single_sensor"]["frames"] == 1
+    ev.add(perfect(new), new)
+    r = ev.result()["regions"]
+    assert r["all"]["frames"] == 2 and r["object_shadow"]["frames"] == r["near_static_2m"]["frames"] == 1
+    assert r["object_shadow"]["cells"] == int(new["object_shadow"].sum())
 
 
 def test_matched_recall_compares_a_cautious_and_a_bold_model_fairly():

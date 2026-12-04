@@ -4,7 +4,7 @@ import pytest
 
 from ocgf.datasets.boxes3d import CLASSES, FrameBoxes
 from ocgf.datasets.kitti360_labels import ROAD
-from ocgf.evaluation.gt_builder import build_frame_gt, free_space, load_layers, save_layers
+from ocgf.evaluation.gt_builder import CORE_LAYERS, LAYERS, build_frame_gt, free_space, load_layers, save_layers
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.geometry.transforms import rigid, transform_points
 
@@ -35,10 +35,18 @@ def street():
     return static, dynamic
 
 
+def frame_boxes(*rows):
+    """rows of (params, class name, dynamic)."""
+    n = len(rows)
+    return FrameBoxes(params=np.array([r[0] for r in rows], float).reshape(-1, 7), names=[r[1] for r in rows],
+                      classes=np.array([CLASSES.index(r[1]) for r in rows], np.int64),
+                      kitti_ids=np.full(n, 13, np.int64), instance_ids=np.arange(1, n + 1, dtype=np.int64),
+                      dynamic=np.array([r[2] for r in rows], bool), interpolated=np.zeros(n, bool),
+                      rider_of=np.full(n, -1, np.int64))
+
+
 def car_boxes():
-    one = lambda v, dt=np.int64: np.array([v], dtype=dt)
-    return FrameBoxes(params=np.array([CAR]), names=["car"], classes=one(CLASSES.index("car")), kitti_ids=one(13),
-                      instance_ids=one(1), dynamic=one(False, bool), interpolated=one(False, bool), rider_of=one(-1))
+    return frame_boxes((CAR, "car", False))
 
 
 def cell(x, y):
@@ -83,4 +91,35 @@ def test_free_space_is_observed_unoccupied_road(frame5):
 def test_layers_round_trip(frame5, tmp_path):
     save_layers(tmp_path / "f.npz", frame5)
     back = load_layers(tmp_path / "f.npz")
+    assert set(back) == set(LAYERS)
     assert all(np.array_equal(back[k], frame5[k], equal_nan=True) for k in frame5)
+
+
+def test_ground_truth_built_before_the_later_layers_still_loads(frame5, tmp_path):
+    np.savez_compressed(tmp_path / "old.npz", **{k: frame5[k] for k in CORE_LAYERS})
+    assert set(load_layers(tmp_path / "old.npz")) == set(CORE_LAYERS)
+    np.savez_compressed(tmp_path / "broken.npz", **{k: frame5[k] for k in CORE_LAYERS[:-1]})
+    with pytest.raises(KeyError, match="observed_cam"):
+        load_layers(tmp_path / "broken.npz")
+
+
+def test_the_object_shadow_lies_behind_object_boxes_not_behind_walls(frame5):
+    shadow = frame5["object_shadow"]
+    assert shadow[cell(25, 5)]                                        # hidden behind the car
+    assert not shadow[cell(15, 3)]                                    # the car itself is not its own shadow
+    assert not shadow[cell(25, -1)] and not shadow[cell(10, 0)]       # open road
+    assert not frame5["observed_lidar"][cell(30, 12)] and not shadow[cell(30, 12)]   # behind the wall only
+    assert not frame5["moving"].any()                                 # the car is a static (parked) box
+
+
+def test_moving_marks_dynamic_object_boxes_and_other_boxes_cast_no_object_shadow():
+    static, dynamic = street()
+    bin_box = (20.0, -3.0, Z + 0.6, 1.0, 1.0, 1.2, 0.0)               # an 'other' box (trash bin), annotated per frame
+    layers = build_frame_gt(GRID, T_WORLD_LIDAR, static, dynamic, 5,
+                            frame_boxes((CAR, "car", True), (bin_box, "other", True)), camera())
+    assert layers["moving"][cell(15, 3)] and not layers["moving"][cell(20, -3)]
+    assert layers["occupied"][cell(20, -3)] == 5                      # still occupied, as every annotated box
+    assert not layers["object_shadow"][cell(30, -4.5)]                # beyond the bin: no object shadow
+    assert not layers["observed_lidar"][cell(30, -4.5)]               # ... though the bin does hide it
+    no_boxes = build_frame_gt(GRID, T_WORLD_LIDAR, static, dynamic, 5, frame_boxes(), camera())
+    assert not no_boxes["object_shadow"].any() and not no_boxes["moving"].any()

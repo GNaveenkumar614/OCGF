@@ -212,12 +212,16 @@ def main(argv=None):
                    checkpoint_epoch=int(ckpt["epoch"]), epochs=int(ckpt["epochs"]), split=split.get("name"),
                    part=args.part, frames=frames_info, run_config=cfg, metrics=result,
                    gate=gate_log.result() if gate_log is not None else None)
-    print(f"\n{'region':>20} {'ffr_pred':>9} {'ffr_hazard':>10} {'free IoU':>9} {'free P':>7} {'free R':>7}")
+    print(f"\n{'region':>20} {'frames':>6} {'ffr_pred':>9} {'ffr_hazard':>10} {'free IoU':>9} {'free P':>7} "
+          f"{'free R':>7} {'bound F':>8}")
     for name, r in result["regions"].items():
         fr = r["free_road"]
         fmt = lambda v: "   n/a" if v is None else f"{v:.3f}"
-        print(f"{name:>20} {fmt(r['ffr_pred']):>9} {fmt(r['ffr_hazard']):>10} {fmt(fr['iou']):>9} "
-              f"{fmt(fr['precision']):>7} {fmt(fr['recall']):>7}")
+        print(f"{name:>20} {r['frames']:>6} {fmt(r['ffr_pred']):>9} {fmt(r['ffr_hazard']):>10} {fmt(fr['iou']):>9} "
+              f"{fmt(fr['precision']):>7} {fmt(fr['recall']):>7} {fmt(r['boundary']['f']):>8}")
+    if "object_shadow" not in result["regions"]:
+        print("(no moving / object_shadow layers in this ground truth: built before 2026-12-04, rebuild it with "
+              "notebook 06 for the near_moving, near_static and object_shadow regions)")
     print(f"calibration ECE (p_free vs free): {result['calibration']['ece']:.4f}")
     if gate_log is not None:
         g = gate_log.result()

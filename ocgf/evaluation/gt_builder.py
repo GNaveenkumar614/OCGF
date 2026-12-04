@@ -17,7 +17,13 @@ Layers per frame on the BEV grid (200 x 160, indexed [ix, iy]):
   observed_lidar  bool     the cell's ground is in line of sight of the LiDAR, occluders = obstacle points and boxes,
                            and at or above its lowest beam (lidar_min_elev_deg)
   observed_cam    bool     the same for the camera centre, and the ground point projects inside the image
+  moving          bool     covered by a box of the four object classes that KITTI-360 annotates per frame (its dynamic
+                           objects: they move during the drive; one waiting at a light still counts)
+  object_shadow   bool     ground hidden from the LiDAR or the camera by a box of the four object classes (box tops as
+                           the only occluders, inside each sensor's coverage), the boxes themselves left out
 free_space(): drivable surface & ~occupied & ~obstacle & labelled & (observed_lidar | observed_cam).
+moving and object_shadow were added on 2026-12-04 (regions of the evaluation, never part of free_space); ground truth
+built before then lacks them, and load_layers returns only the layers a file holds.
 """
 from __future__ import annotations
 
@@ -35,8 +41,10 @@ from ..geometry.raster import box_cells
 from ..geometry.transforms import invert_rigid
 from ..geometry.viewshed import above_lowest_beam, viewshed
 
-LAYERS = ("ground_z", "ground_class", "labelled", "occupied", "obstacle", "observed_lidar", "observed_cam")
+CORE_LAYERS = ("ground_z", "ground_class", "labelled", "occupied", "obstacle", "observed_lidar", "observed_cam")
+LAYERS = CORE_LAYERS + ("moving", "object_shadow")
 OCCUPIED_CLASSES = ("none", "car", "large_vehicle", "pedestrian", "cyclist", "other")
+N_OBJECT_CLASSES = 4                    # box classes 0..3 (codes 1..4 in `occupied`) are the four object classes
 
 
 @dataclass(frozen=True)
@@ -153,23 +161,38 @@ def build_frame_gt(grid: BEVGrid, T_world_lidar, static: dict, dynamic: dict | N
 
     # object boxes: occupancy by class (specific classes drawn last, so they win over 'other') and box tops as occluders
     occupied = np.zeros((nx, ny), dtype=np.uint8)
+    moving = np.zeros((nx, ny), dtype=bool)
+    object_top = np.full((nx, ny), np.nan)                               # the four object classes only
     order = np.argsort(-np.asarray(boxes.classes)) if len(boxes) else []
     for k in order:
         ix, iy = box_cells(boxes.params[k], grid)
         occupied[ix, iy] = int(boxes.classes[k]) + 1
         top = boxes.params[k, 2] + boxes.params[k, 5] / 2
         occluder_top[ix, iy] = np.fmax(occluder_top[ix, iy], top)
+        if boxes.classes[k] < N_OBJECT_CLASSES:
+            object_top[ix, iy] = np.fmax(object_top[ix, iy], top)
+            moving[ix, iy] |= bool(boxes.dynamic[k])
 
-    observed_lidar = (viewshed(grid, (0.0, 0.0, 0.0), ground_z, occluder_top)
-                      & above_lowest_beam(grid, (0.0, 0.0, 0.0), ground_z, cfg.lidar_min_elev_deg))
-    cam_origin = invert_rigid(camera.T_cam_lidar)[:3, 3]
+    lidar_origin, cam_origin = (0.0, 0.0, 0.0), invert_rigid(camera.T_cam_lidar)[:3, 3]
+    lidar_cover = above_lowest_beam(grid, lidar_origin, ground_z, cfg.lidar_min_elev_deg)
+    observed_lidar = viewshed(grid, lidar_origin, ground_z, occluder_top) & lidar_cover
     xs, ys = grid.center_grid()
     _, _, in_fov = project(np.column_stack([xs.ravel(), ys.ravel(), z_fill.ravel()]), camera)
-    observed_cam = viewshed(grid, cam_origin, ground_z, occluder_top) & in_fov.reshape(nx, ny)
+    in_fov = in_fov.reshape(nx, ny)
+    observed_cam = viewshed(grid, cam_origin, ground_z, occluder_top) & in_fov
+
+    # what the objects alone hide (the filled ground, so holes in the cloud are not shadows), from either sensor
+    object_shadow = np.zeros((nx, ny), dtype=bool)
+    if np.isfinite(object_top).any():
+        hidden_lidar = ~viewshed(grid, lidar_origin, z_fill, object_top) & above_lowest_beam(
+            grid, lidar_origin, z_fill, cfg.lidar_min_elev_deg)
+        hidden_cam = ~viewshed(grid, cam_origin, z_fill, object_top) & in_fov
+        object_shadow = (hidden_lidar | hidden_cam) & ~np.isfinite(object_top)
 
     return {"ground_z": ground_z.astype(np.float16), "ground_class": ground_class.astype(np.uint8),
             "labelled": labelled, "occupied": occupied, "obstacle": obstacle,
-            "observed_lidar": observed_lidar, "observed_cam": observed_cam}
+            "observed_lidar": observed_lidar, "observed_cam": observed_cam,
+            "moving": moving, "object_shadow": object_shadow}
 
 
 def free_space(layers: dict, drivable=(ROAD,)) -> np.ndarray:
@@ -181,12 +204,16 @@ def free_space(layers: dict, drivable=(ROAD,)) -> np.ndarray:
 
 def save_layers(path, layers: dict) -> None:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **{k: layers[k] for k in LAYERS})
+    np.savez_compressed(path, **{k: layers[k] for k in LAYERS if k in layers})
 
 
 def load_layers(path) -> dict:
+    """The layers the file holds: every core layer (an error if one is missing), and the later layers if present."""
     with np.load(path) as f:
-        return {k: f[k] for k in LAYERS}
+        missing = [k for k in CORE_LAYERS if k not in f.files]
+        if missing:
+            raise KeyError(f"{path}: ground truth without the layers {missing}")
+        return {k: f[k] for k in LAYERS if k in f.files}
 
 
 def settings(cfg: GTConfig) -> dict:

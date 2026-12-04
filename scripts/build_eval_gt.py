@@ -21,7 +21,7 @@ from matplotlib.figure import Figure
 from ocgf.datasets.kitti360 import Kitti360Sequence
 from ocgf.datasets.kitti360_labels import GROUND_SURFACES, LABEL_NAMES, ROAD
 from ocgf.datasets.locate import describe_prepared, prepared_drive
-from ocgf.evaluation.gt_builder import (OCCUPIED_CLASSES, GTConfig, build_frame_gt, free_space, load_window,
+from ocgf.evaluation.gt_builder import (LAYERS, OCCUPIED_CLASSES, GTConfig, build_frame_gt, free_space, load_window,
                                         save_layers, settings)
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.geometry.projection import project
@@ -39,7 +39,8 @@ def frame_summary(layers: dict) -> dict:
     return {"labelled": share(layers["labelled"]), "road": share(layers["ground_class"] == ROAD),
             "occupied": share(layers["occupied"] > 0), "obstacle": share(layers["obstacle"]),
             "observed": share(observed), "observed_lidar": share(layers["observed_lidar"]),
-            "observed_cam": share(layers["observed_cam"]), "free": share(free_space(layers))}
+            "observed_cam": share(layers["observed_cam"]), "free": share(free_space(layers)),
+            "moving": share(layers["moving"]), "object_shadow": share(layers["object_shadow"])}
 
 
 def draw_qa(path, seq, frame, layers, grid):
@@ -157,7 +158,7 @@ def main(argv=None):
 
     (out / "summary.jsonl").write_text("".join(json.dumps(s) + "\n" for s in summaries))
     mean = {k: round(float(np.mean([s[k] for s in summaries])), 4) for k in summaries[0] if k != "fid"} if summaries else {}
-    write_manifest(out / "manifest.json", kind="eval_gt", sequence=seq.sequence, settings=settings(cfg),
+    write_manifest(out / "manifest.json", kind="eval_gt", sequence=seq.sequence, settings=settings(cfg), layers=LAYERS,
                    grid={"x": [grid.x_min, grid.x_max], "y": [grid.y_min, grid.y_max], "res": grid.res},
                    frames=len(summaries), windows=windows, mean_shares=mean)
     print(f"done: {len(summaries)} frames; mean shares of the grid: {mean}")
