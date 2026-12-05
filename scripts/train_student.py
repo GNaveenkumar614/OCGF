@@ -19,7 +19,8 @@
 
 Frames: the road-labelled frames in the split's train part (and its val part, for a loss against the teachers' labels
 that only shows convergence). The split is frame-level for one drive (kitti360_d0000_dev_v1: starter phase, debugging
-only) or drive-level (kitti360_paper_v1). BEV records are built for any frame that has none yet; a records folder
+only) or drive-level (kitti360_paper_v1_frames for the paper runs: its four training drives; val/test frames near a
+training route are excluded). BEV records are built for any frame that has none yet; a records folder
 holds one configuration only (inputs, targets, object file). With objects (the config's `objects:` switches),
 --objects is searched for each drive's MTrans object file. Writes train.log, metrics.jsonl, ckpt/last.pt and
 manifest.json (resolved config, seed, git commit, frames, object file) to --out; the same command again resumes.
@@ -46,7 +47,7 @@ from ocgf.datasets.kitti_raw import KittiRawSequence
 from ocgf.datasets.locate import (describe_prepared, find_kitti_raw, find_object_file, find_outputs, list_outputs,
                                   prepared_drive)
 from ocgf.datasets.objects import read_object_file
-from ocgf.datasets.splits import from_ranges, resolve_rule
+from ocgf.datasets.splits import part_frames, resolve_rule
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.models.student import LANE_PREFIX, Student
 from ocgf.training.data import StudentFrames, previous_frames
@@ -66,13 +67,6 @@ def file_logger(path: Path):
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     return log
-
-
-def split_frames(split: dict, sequence: str, part: str) -> np.ndarray | None:
-    """Frames of `sequence` in the split's part: an array (frame-level split), None for all (drive-level), or empty."""
-    if "splits" in split:
-        return from_ranges(split["splits"][part]) if split.get("sequence") == sequence else np.zeros(0, np.int64)
-    return None if sequence in split.get(part, []) else np.zeros(0, np.int64)
 
 
 def find_label_dir(root: Path, sequence: str) -> Path:
@@ -251,8 +245,7 @@ def main(argv=None):
             labelled = np.array(sorted(int(f.stem) for f in label_dir.glob("*.npz")), np.int64)
         parts = {}
         for part in ("train", "val"):
-            allowed = split_frames(split, seq.sequence, part)
-            parts[part] = labelled if allowed is None else labelled[np.isin(labelled, allowed)]
+            parts[part] = part_frames(split, seq.sequence, part, labelled)
         parts["train"] = parts["train"][: args.max_frames]
         frames_info[seq.sequence] = {k: len(v) for k, v in parts.items()}
         needed = np.concatenate([parts["train"], parts["val"]]).astype(int).tolist()

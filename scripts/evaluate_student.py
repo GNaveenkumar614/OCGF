@@ -6,7 +6,8 @@
         --sequence 2013_05_28_drive_0000_sync --eval-gt /kaggle/temp/eval_gt \
         --split configs/splits/kitti360_d0000_dev_v1.json --part val --stage-dir /kaggle/temp/stage
 
-Frames: the frames of the split part that have ground truth. The model sees only the image, the scan and the
+Frames: the frames of the split part that have ground truth (for kitti360_paper_v1_frames, minus the val/test frames
+excluded as revisits of a training route). The model sees only the image, the scan and the
 calibration: its BEV inputs are recomputed from the scan, as at inference. The ground truth is read only to score.
 Writes <out>/metrics.json (micro-averaged metrics, the checkpoint's epoch, the run's config), frames.jsonl (per-frame
 values, for dispersion and failure cases), qa/<frame>.png and, with --save-preds, preds/<frame>.npz (float16 p_road,
@@ -33,7 +34,7 @@ from matplotlib.figure import Figure
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, prepared_drive
 from ocgf.datasets.objects import FrameObjects, any_footprints, read_object_file
-from ocgf.datasets.splits import from_ranges
+from ocgf.datasets.splits import part_frames
 from ocgf.evaluation.gate_log import GateLog
 from ocgf.evaluation.gt_builder import load_layers
 from ocgf.evaluation.perturb import parse_spec, perturb_objects, spec_name
@@ -51,14 +52,6 @@ def find_gt_dir(root: Path, sequence: str) -> Path:
     if not found:
         raise FileNotFoundError(f"no evaluation ground truth for {sequence} under {root}")
     return found[0]
-
-
-def part_frames(split: dict, sequence: str, part: str, available: np.ndarray) -> np.ndarray:
-    if "splits" in split:
-        if split.get("sequence") != sequence:
-            return available[:0]
-        return available[np.isin(available, from_ranges(split["splits"][part]))]
-    return available if sequence in split.get(part, []) else available[:0]
 
 
 def draw_qa(path, fid, image, probs, layers, grid, threshold):

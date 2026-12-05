@@ -13,6 +13,13 @@ revisit_m (world x/y) to any train frame are dropped too, which catches route re
 
 Lanes (branch lanes/v1, kitti_raw_0042_lanes_v1): the same distance split, stored as a rule (resolve_rule) because the
 KITTI raw drive is not on the dev machine; it resolves on the drive's OXTS frame index at training time.
+
+Paper runs (kitti360_paper_v1_frames, 2026-12-05, scripts/make_paper_split.py): kitti360_paper_v1's drives, each
+drive's data-prep settings ("drives": role and frame spacing), and the revisit rule written out as "exclude" ranges:
+the val/test frames whose GPS position lies within revisit_m of any point of a train drive's route. Computed from
+the OXTS of every frame, so it needs no data-prep output and is frozen before any run; using the whole route of the
+train drives (not only their training frames) makes it slightly stricter than the starter rule. part_frames applies
+it for training, evaluation and the status check alike.
 """
 from __future__ import annotations
 
@@ -74,6 +81,49 @@ def distance_split(index: dict, fractions=(0.70, 0.15, 0.15), names=("train", "v
                        for n, f in splits.items() if len(f)},
     }
     return splits, report
+
+
+def part_frames(split: dict, sequence: str, part: str, frames) -> np.ndarray:
+    """The frames among `frames` that belong to `part` of the split, for one drive.
+    Frame-level split of one drive ("sequence" + "splits", also a resolved rule): its ranges for `part`.
+    Drive-level split: every frame of a drive listed under `part`, minus the split's "exclude" ranges for that drive
+    (kitti360_paper_v1_frames: val/test frames near a train drive's route); no frames for a drive not in `part`."""
+    frames = np.asarray(frames, dtype=np.int64)
+    if "splits" in split:
+        if split.get("sequence") != sequence:
+            return frames[:0]
+        return frames[np.isin(frames, from_ranges(split["splits"].get(part, [])))]
+    if sequence not in split.get(part, []):
+        return frames[:0]
+    excluded = (split.get("exclude") or {}).get(sequence)
+    return frames[~np.isin(frames, from_ranges(excluded))] if excluded else frames
+
+
+def drive_settings(split: dict, sequence: str) -> dict:
+    """{"role", "keep_every_m"} of a drive, from a split that lists its drives' data-prep settings under "drives"
+    (kitti360_paper_v1_frames), for the data-prep notebook."""
+    drives = split.get("drives") or {}
+    if sequence not in drives:
+        raise KeyError(f"{sequence} is not a drive of split {split.get('name')} (its drives: {sorted(drives)})")
+    s = drives[sequence]
+    return {"role": s["role"], "keep_every_m": s.get("keep_every_m")}
+
+
+def revisit_exclusions(routes: dict, train: list, others: list, revisit_m: float = 50.0) -> tuple[dict, dict]:
+    """Frames of the `others` drives within revisit_m of any point of a `train` drive's route.
+    routes: {sequence: (frames [N], xy [N, 2])}, xy in metres in one frame shared by every drive (from GPS).
+    Returns ({sequence: [[start, end], ...]}, {sequence: {"frames", "excluded", "share", "nearest_train_m"}})."""
+    tree = cKDTree(np.concatenate([np.asarray(routes[s][1], dtype=np.float64) for s in train]))
+    exclude, report = {}, {}
+    for s in others:
+        frames, xy = np.asarray(routes[s][0], dtype=np.int64), np.asarray(routes[s][1], dtype=np.float64)
+        dist, _ = tree.query(xy)
+        near = frames[dist < revisit_m]
+        exclude[s] = to_ranges(near)
+        report[s] = {"frames": int(len(frames)), "excluded": int(len(near)),
+                     "share": round(float(len(near)) / max(len(frames), 1), 4),
+                     "nearest_train_m": round(float(dist.min()), 1) if len(dist) else None}
+    return exclude, report
 
 
 def resolve_rule(split: dict, index: dict) -> dict:

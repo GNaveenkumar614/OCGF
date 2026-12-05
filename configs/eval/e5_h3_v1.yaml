@@ -1,0 +1,14 @@
+# E5 perturbation set for the H3 findings on the paper split (decided 2026-12-05).
+# Notebook 08 (PERTURBATION_SET) evaluates every run clean and under each enabled entry, in this order; specs follow
+# ocgf/evaluation/perturb.py and take the starter E5's values, so the two phases compare.
+# Initial phase: rings=4 and blur on. rings=2 and patches are switched on if GPU time allows.
+name: e5_h3_v1
+perturbations:
+  - spec: "rings=4"       # 16-beam LiDAR: the one perturbation that did real damage on the starter split
+    enabled: true
+  - spec: "blur=3"        # camera Gaussian blur, sigma 3 px
+    enabled: true
+  - spec: "rings=2"       # 32-beam LiDAR
+    enabled: false
+  - spec: "patches=4"     # 4 black patches, each 1/8 of the width and 1/4 of the height: local camera damage
+    enabled: false

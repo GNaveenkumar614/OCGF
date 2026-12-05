@@ -35,7 +35,8 @@ objects (H1). Added 2026-12-04, for the abstract's dynamic obstacles, partial oc
     single_sensor              cells observed by exactly one sensor (LiDAR xor camera)
 The first three need ground truth built from 2026-12-04 on; older ground truth leaves them out. Each region reports the
 frames it was computed on. Counts are summed over frames (micro averages); per-frame values go to the caller for
-dispersion and failure cases.
+dispersion and failure cases, with each region's counts behind ffr_pred, ffr_hazard and free-road IoU (n_pred_free,
+n_false_free, n_hazard, n_free_tp, n_free_fp, n_free_fn), so ocgf.evaluation.aggregate can bootstrap them over frames.
 """
 from __future__ import annotations
 
@@ -107,6 +108,7 @@ def regions(grid: BEVGrid, g: dict, cfg: MetricConfig) -> dict:
 
 
 _FOUR = generate_binary_structure(2, 1)
+FRAME_COUNTS = ("pred_free", "false_free", "hazard", "free_tp", "free_fp", "free_fn")   # per frame, as n_<count>
 
 
 def edge(mask: np.ndarray) -> np.ndarray:
@@ -182,7 +184,8 @@ class Evaluator:
                            "ffr_hazard": _ratio(c["false_free"], c["hazard"]),
                            "free_iou": _ratio(c["free_tp"], c["free_tp"] + c["free_fp"] + c["free_fn"]),
                            "boundary_f": _boundary(c["edge_pred_hit"], c["edge_pred"], c["edge_gt_hit"],
-                                                   c["edge_gt"])["f"]}
+                                                   c["edge_gt"])["f"],
+                           **{f"n_{k}": int(c[k]) for k in FRAME_COUNTS}}
         for k, name in enumerate(OCCUPIED_CLASSES[1:], start=1):
             cells = layers["occupied"] == k
             self.classes[name]["cells"] += int(cells.sum())

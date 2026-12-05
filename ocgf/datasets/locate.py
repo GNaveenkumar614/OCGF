@@ -227,3 +227,14 @@ def find_detections(root, sequence: str, log=print) -> Path | None:
             if p != use:
                 log(f"  not used: {p} ({counts[p]} frames)")
     return use
+
+
+def find_evaluations(root, part: str) -> dict[tuple[str, str], Path]:
+    """{(run folder, perturbation folder): folder} of every student evaluation under root for one split part: notebook
+    08's layout <run>/<part>/<perturbation>/ with metrics.json and frames.jsonl ('clean' for no perturbation). The
+    first one found wins."""
+    found = {}
+    for here, _, filenames in _pruned_walk(root):
+        if "metrics.json" in filenames and "frames.jsonl" in filenames and here.parent.name == part:
+            found.setdefault((here.parent.parent.name, here.name), here)
+    return found

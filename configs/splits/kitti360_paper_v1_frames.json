@@ -1,0 +1,98 @@
+{
+ "name": "kitti360_paper_v1_frames",
+ "base": "kitti360_paper_v1",
+ "decided": "2026-12-05",
+ "level": "drive",
+ "dataset": "kitti360",
+ "train": [
+  "2013_05_28_drive_0000_sync",
+  "2013_05_28_drive_0002_sync",
+  "2013_05_28_drive_0004_sync",
+  "2013_05_28_drive_0005_sync"
+ ],
+ "val": [
+  "2013_05_28_drive_0006_sync"
+ ],
+ "test": [
+  "2013_05_28_drive_0009_sync",
+  "2013_05_28_drive_0010_sync"
+ ],
+ "unused": [
+  "2013_05_28_drive_0003_sync",
+  "2013_05_28_drive_0007_sync"
+ ],
+ "drives": {
+  "2013_05_28_drive_0000_sync": {
+   "role": "train",
+   "keep_every_m": null,
+   "note": "prepared on 2026-10-18 as 'dev' (every frame kept, semantic window required, before the window rule by role); its data-prep output is reused"
+  },
+  "2013_05_28_drive_0002_sync": {
+   "role": "train",
+   "keep_every_m": 2.5
+  },
+  "2013_05_28_drive_0004_sync": {
+   "role": "train",
+   "keep_every_m": 2.5
+  },
+  "2013_05_28_drive_0005_sync": {
+   "role": "train",
+   "keep_every_m": 2.5
+  },
+  "2013_05_28_drive_0006_sync": {
+   "role": "val",
+   "keep_every_m": 2.5
+  },
+  "2013_05_28_drive_0009_sync": {
+   "role": "test",
+   "keep_every_m": 2.5
+  },
+  "2013_05_28_drive_0010_sync": {
+   "role": "test",
+   "keep_every_m": 2.5
+  }
+ },
+ "revisit_m": 50.0,
+ "exclude": {
+  "2013_05_28_drive_0006_sync": [
+   [0, 202],
+   [2411, 2663],
+   [7896, 8104],
+   [8112, 8235],
+   [8727, 9024],
+   [9031, 9638],
+   [9689, 9698]
+  ],
+  "2013_05_28_drive_0009_sync": [],
+  "2013_05_28_drive_0010_sync": []
+ },
+ "exclude_sha256": "ac410af832f0b1f95f003930e60851c341849c8fa7a2c3868e3b8de675e09b66",
+ "report": {
+  "2013_05_28_drive_0006_sync": {
+   "frames": 9699,
+   "excluded": 1705,
+   "share": 0.1758,
+   "nearest_train_m": 0.0
+  },
+  "2013_05_28_drive_0009_sync": {
+   "frames": 14051,
+   "excluded": 0,
+   "share": 0.0,
+   "nearest_train_m": 4129.3
+  },
+  "2013_05_28_drive_0010_sync": {
+   "frames": 3836,
+   "excluded": 0,
+   "share": 0.0,
+   "nearest_train_m": 2270.9
+  }
+ },
+ "source": "OXTS lat/lon of every frame (data_poses_oxts.zip); every OXTS point of the train drives counts as route; scripts/make_paper_split.py",
+ "frame_rules": {
+  "keep_every_m": "2.5 for every drive except 0000, which keeps all frames",
+  "usable": "image, scan, pose, aligned (gap <= 20 ms), >= 50 m of future path; val and test frames must also lie inside a semantic window (the evaluation ground truth exists only there), train frames need not",
+  "revisit_m": "50: val/test frames within 50 m (GPS) of any train frame are dropped (0006 passes 0004/0005 on 5-13 % of its route)",
+  "sample_m": "5: training, teacher and evaluation frames are kept usable frames every 5 m",
+  "frame_level_split": "written as a separate file once every drive's frame index exists"
+ }
+}
