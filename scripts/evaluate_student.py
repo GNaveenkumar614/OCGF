@@ -6,10 +6,11 @@
         --sequence 2013_05_28_drive_0000_sync --eval-gt /kaggle/temp/eval_gt \
         --split configs/splits/kitti360_d0000_dev_v1.json --part val --stage-dir /kaggle/temp/stage
 
-Frames: the frames of the split part that have ground truth. The model sees only the image, the scan and the
+Frames: the frames of the split part that have ground truth (for kitti360_paper_v1_frames, minus the val/test frames
+excluded as revisits of a training route). The model sees only the image, the scan and the
 calibration: its BEV inputs are recomputed from the scan, as at inference. The ground truth is read only to score.
 Writes <out>/metrics.json (micro-averaged metrics, the checkpoint's epoch, the run's config), frames.jsonl (per-frame
-values, for dispersion and failure cases), qa/<frame>.png and, with --save-preds, preds/<frame>.npz (float16 p_road,
+values, for dispersion and failure cases), qa/<frame>.png and, with --save-preds, preds/<sequence>/<frame>.npz (float16 p_road,
 p_occ, p_unk).
 
 Objects: a run whose config uses object inputs or box occluders reads the drive's MTrans object file (--objects), the
@@ -33,7 +34,8 @@ from matplotlib.figure import Figure
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, prepared_drive
 from ocgf.datasets.objects import FrameObjects, any_footprints, read_object_file
-from ocgf.datasets.splits import from_ranges
+from ocgf.datasets.splits import part_frames
+from ocgf.utils.atomic import save_npz, write_text
 from ocgf.evaluation.gate_log import GateLog
 from ocgf.evaluation.gt_builder import load_layers
 from ocgf.evaluation.perturb import parse_spec, perturb_objects, spec_name
@@ -51,14 +53,6 @@ def find_gt_dir(root: Path, sequence: str) -> Path:
     if not found:
         raise FileNotFoundError(f"no evaluation ground truth for {sequence} under {root}")
     return found[0]
-
-
-def part_frames(split: dict, sequence: str, part: str, available: np.ndarray) -> np.ndarray:
-    if "splits" in split:
-        if split.get("sequence") != sequence:
-            return available[:0]
-        return available[np.isin(available, from_ranges(split["splits"][part]))]
-    return available if sequence in split.get(part, []) else available[:0]
 
 
 def draw_qa(path, fid, image, probs, layers, grid, threshold):
@@ -190,10 +184,9 @@ def main(argv=None):
                     layers = load_layers(gt_dir / f"{f:010d}.npz")
                     fr = ev.add(p_i, layers)
                     rows.append({"fid": seq.fid(f), **{f"{r}/{k}": v for r, d in fr.items() for k, v in d.items()}})
-                    if args.save_preds:
-                        (out / "preds").mkdir(exist_ok=True)
-                        np.savez_compressed(out / "preds" / f"{f:010d}.npz",
-                                            **{k: v.astype(np.float16) for k, v in p_i.items()})
+                    if args.save_preds:                    # per drive: two test drives can share frame numbers
+                        save_npz(out / "preds" / seq.sequence / f"{f:010d}.npz",
+                                 **{k: v.astype(np.float16) for k, v in p_i.items()})
                     if f in qa:
                         draw_qa(out / "qa" / f"{f:010d}.png", seq.fid(f), seq.image(f), p_i, layers, grid,
                                 mcfg.threshold)
@@ -203,7 +196,7 @@ def main(argv=None):
                          f"drive in that part {frames_info}. A trial data-prep (e.g. 200 frames at the start of the "
                          f"drive) has frames in the train part only: use --part train for a pipeline check.")
 
-    (out / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_text(out / "frames.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
     result = ev.result()
     write_manifest(out / "metrics.json", kind="student_eval", run=str(args.run), mode=model_cfg.mode,
                    objects=res.switches, object_source=res.object_source, post_hoc_boxes=args.post_hoc_boxes,
@@ -212,12 +205,16 @@ def main(argv=None):
                    checkpoint_epoch=int(ckpt["epoch"]), epochs=int(ckpt["epochs"]), split=split.get("name"),
                    part=args.part, frames=frames_info, run_config=cfg, metrics=result,
                    gate=gate_log.result() if gate_log is not None else None)
-    print(f"\n{'region':>20} {'ffr_pred':>9} {'ffr_hazard':>10} {'free IoU':>9} {'free P':>7} {'free R':>7}")
+    print(f"\n{'region':>20} {'frames':>6} {'ffr_pred':>9} {'ffr_hazard':>10} {'free IoU':>9} {'free P':>7} "
+          f"{'free R':>7} {'bound F':>8}")
     for name, r in result["regions"].items():
         fr = r["free_road"]
         fmt = lambda v: "   n/a" if v is None else f"{v:.3f}"
-        print(f"{name:>20} {fmt(r['ffr_pred']):>9} {fmt(r['ffr_hazard']):>10} {fmt(fr['iou']):>9} "
-              f"{fmt(fr['precision']):>7} {fmt(fr['recall']):>7}")
+        print(f"{name:>20} {r['frames']:>6} {fmt(r['ffr_pred']):>9} {fmt(r['ffr_hazard']):>10} {fmt(fr['iou']):>9} "
+              f"{fmt(fr['precision']):>7} {fmt(fr['recall']):>7} {fmt(r['boundary']['f']):>8}")
+    if "object_shadow" not in result["regions"]:
+        print("(no moving / object_shadow layers in this ground truth: built before 2026-12-04, rebuild it with "
+              "notebook 06 for the near_moving, near_static and object_shadow regions)")
     print(f"calibration ECE (p_free vs free): {result['calibration']['ece']:.4f}")
     if gate_log is not None:
         g = gate_log.result()

@@ -8,10 +8,15 @@ E0 baselines use none; the E1 post-hoc arm uses targets only (boxes are subtract
 arm uses all three. `objects.source` picks the object file: "detector" (MTrans on the detector's boxes, the real
 pipeline), or E3's oracle arms "oracle2d" (MTrans on ground-truth 2D boxes) and "oracle3d" (ground-truth 3D boxes).
 Training and evaluation resolve a run's config the same way, so they never disagree.
+
+`targets_override:` (added 2026-12-05 for the pseudo-label threshold ablation) is merged over the targets file the
+config names, e.g. {targets: {strict_quality: 0.5}}; records_key() then gives such a run its own records folder.
 """
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -48,6 +53,8 @@ def load_config(path) -> dict:
     cfg = _merged(path)
     if "targets" in cfg:
         cfg["targets_config"] = yaml.safe_load((path.parent / cfg["targets"]).read_text())
+        if cfg.get("targets_override"):
+            cfg["targets_config"] = _merge(cfg["targets_config"], cfg["targets_override"])
     return cfg
 
 
@@ -80,3 +87,13 @@ def resolve(cfg: dict) -> Resolved:
     return Resolved(model=model, train=TrainConfig.from_dict(cfg.get("train")), loss=LossWeights.from_dict(cfg.get("loss")),
                     inputs=inputs, targets=targets, objects=ObjectConfig.from_dict(tc.get("objects")),
                     switches=switches, object_source=source)
+
+
+def records_key(res: Resolved) -> str:
+    """The BEV-records folder name of a run: runs whose BEV inputs, targets and object file agree share one folder
+    (train_student refuses a folder built with other settings). Readable switches plus a hash of the settings."""
+    boxes = res.inputs.box_occluders or res.targets.box_targets
+    body = json.dumps({"inputs": res.inputs.to_dict(), "targets": res.targets.to_dict(),
+                       "source": res.object_source if boxes else None}, sort_keys=True, default=str)
+    return (f"occluders{int(res.inputs.box_occluders)}_targets{int(res.targets.box_targets)}_{res.object_source}_"
+            f"{hashlib.sha256(body.encode()).hexdigest()[:8]}")

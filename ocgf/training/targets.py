@@ -24,6 +24,7 @@ from ..geometry.bev_grid import BEVGrid
 from ..geometry.ground import height_above_ground
 from ..geometry.projection import project
 from ..datasets.objects import any_footprints, strict_footprints
+from ..utils.atomic import save_npz
 
 TARGETS = ("road_t", "unk_t", "occ_t")
 
@@ -120,7 +121,7 @@ def save_record(path, inputs: dict, targets: dict) -> None:
         if np.issubdtype(dtype, np.integer) and not np.issubdtype(np.asarray(value).dtype, np.bool_):
             value = np.clip(value, 0, np.iinfo(dtype).max)
         out[key] = np.asarray(value).astype(dtype)
-    np.savez_compressed(path, **out)
+    save_npz(path, **out)                             # atomic: a killed run leaves no truncated record
 
 
 def load_record(path) -> dict:

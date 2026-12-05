@@ -14,11 +14,18 @@ Outputs in cfg.out_dir:
   scans/<seq>/shard_*.zip, images/<seq>/shard_*.zip (zip-sourced images only), scan_stats.csv,
   velodyne_timestamps/<seq>.txt, image_timestamps/<seq>.txt (if extracted), frame_index/<seq>.csv, report/,
   dev_sample.zip (if dev_frames), dataset_map.yaml, inputs_map.yaml, manifest.json
+
+Resume (cfg.resume, the paper pipeline): the scan and image stages each leave a marker (scans_done.json,
+images_done.json) naming the frames they wrote, once they are complete. A rerun with the same kept frames keeps a
+finished stage (reloading scan_stats.csv and the ring profiles) and redoes only an unfinished one; without resume, or
+with other frames, every stage starts clean as before.
 """
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
+import json
 import os
 import re
 import shutil
@@ -33,6 +40,7 @@ from PIL import Image
 
 from ..geometry.calib import kitti360_camera, kitti360_pose_from_lidar
 from ..geometry.projection import project
+from ..utils.atomic import write_json
 from ..utils.provenance import write_manifest
 from . import frame_index as fi
 from .dataset_map import describe_tree, discover_kitti360, missing_required, write_dataset_map
@@ -65,6 +73,7 @@ class PrepConfig:
     dev_frames: int = 50                 # 0: no dev sample (only drive 0000 needs one)
     dev_margin_m: float = 60.0           # accumulated semantics kept around the dev-sample trajectory
     max_frames: int | None = None        # debugging: stop after this many scans
+    resume: bool = False                 # keep finished scan/image stages of an earlier run with the same frames
 
     def __post_init__(self):
         for name in ("input_root", "out_dir", "scratch_dir", "sources"):
@@ -279,6 +288,38 @@ def stage_sources(cfg: PrepConfig, found: dict, sources: dict, log=_log) -> dict
     if not scans:
         raise FileNotFoundError(f"no {cfg.sequence} scans in the velodyne zip")
     return {"velodyne_zip": velodyne_zip, "velodyne_read": how, "scans": scans, "images": images}
+
+
+# ---------------------------------------------------------------- resume markers
+
+def _frames_key(frames) -> str:
+    return hashlib.sha256(np.asarray(sorted(int(f) for f in frames), dtype=np.int64).tobytes()).hexdigest()
+
+
+def stage_done(cfg: PrepConfig, name: str, frames) -> bool:
+    """True if a resumed run may keep the finished `name` stage: its marker names exactly these frames."""
+    marker = cfg.out_dir / f"{name}_done.json"
+    if not cfg.resume or not marker.exists():
+        return False
+    try:
+        return json.loads(marker.read_text()).get("frames_sha256") == _frames_key(frames)
+    except (OSError, ValueError):
+        return False
+
+
+def mark_done(cfg: PrepConfig, name: str, frames) -> None:
+    write_json(cfg.out_dir / f"{name}_done.json", {"stage": name, "frames": len(frames),
+                                                    "frames_sha256": _frames_key(frames)})
+
+
+def load_scan_stage(cfg: PrepConfig) -> tuple[dict, dict]:
+    """The per-scan stats and ring profiles a finished scan stage wrote."""
+    with open(cfg.out_dir / "scan_stats.csv", newline="") as f:
+        rows = list(csv.reader(f))
+    stats = {name: np.array([int(r[j]) for r in rows[1:]], dtype=np.int64) for j, name in enumerate(rows[0])}
+    with np.load(cfg.out_dir / "report" / "ring_profiles.npz") as z:
+        profiles = {k: z[k] for k in z.files}
+    return stats, profiles
 
 
 # ---------------------------------------------------------------- frame selection and index
@@ -555,8 +596,17 @@ def run_all(cfg: PrepConfig, log=_log) -> dict:
     src = timed("sources", stage_sources, cfg, found, sources, log)
     index = timed("select", stage_select, cfg, found, src, log)
     kept = index["frame"][index["kept"]]
-    scan_stats, profiles = timed("scans", stage_scans, cfg, src, kept, log)
-    timed("images", stage_images, cfg, src, kept, log)
+    if stage_done(cfg, "scans", kept):
+        log(f"scans: kept from the earlier run ({len(kept)} frames, {cfg.out_dir / 'scans_done.json'})")
+        scan_stats, profiles = load_scan_stage(cfg)
+    else:
+        scan_stats, profiles = timed("scans", stage_scans, cfg, src, kept, log)
+        mark_done(cfg, "scans", kept)
+    if stage_done(cfg, "images", kept):
+        log(f"images: kept from the earlier run ({cfg.out_dir / 'images_done.json'})")
+    else:
+        timed("images", stage_images, cfg, src, kept, log)
+        mark_done(cfg, "images", kept)
     index = timed("frame_index", stage_frame_index, cfg, index, scan_stats, log)
     timed("report", stage_report, cfg, found, index, scan_stats, profiles, src, log)
     if cfg.dev_frames:

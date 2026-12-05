@@ -45,6 +45,31 @@ def parse_spec(spec: str | None) -> dict[str, float]:
     return out
 
 
+def perturbation_set(path) -> list[str]:
+    """The enabled specs of a perturbation-set file (configs/eval/*.yaml: "perturbations", a list of {spec, enabled}),
+    in file order. Every spec is checked with parse_spec; a duplicate or a missing switch is an error."""
+    import yaml
+    from pathlib import Path
+
+    record = yaml.safe_load(Path(path).read_text()) or {}
+    entries = record.get("perturbations")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError(f"{path}: no 'perturbations' list")
+    specs, enabled = [], []
+    for e in entries:
+        if not isinstance(e, dict) or set(e) != {"spec", "enabled"} or not isinstance(e["enabled"], bool):
+            raise ValueError(f"{path}: each entry needs exactly 'spec' and 'enabled' (true/false), got {e!r}")
+        parse_spec(e["spec"])
+        if not e["spec"].strip():
+            raise ValueError(f"{path}: an empty spec (the clean evaluation always runs; leave it out)")
+        specs.append(spec_name(e["spec"]))
+        if e["enabled"]:
+            enabled.append(e["spec"])
+    if len(specs) != len(set(specs)):
+        raise ValueError(f"{path}: a perturbation is listed twice")
+    return enabled
+
+
 def _rng(seed: int, frame: int, term: str) -> np.random.Generator:
     return np.random.default_rng([seed, int(frame), zlib.crc32(term.encode())])
 

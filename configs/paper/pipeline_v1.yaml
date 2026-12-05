@@ -1,0 +1,120 @@
+# The final paper run on one machine (decided 2026-12-05), from the downloads to the figures, resumable at every step.
+#
+#   python scripts/paper_pipeline.py --root /data/ocgf status           what is done, running, waiting, failed
+#   python scripts/paper_pipeline.py --root /data/ocgf run --dry-run    the commands that would run, nothing started
+#   python scripts/paper_pipeline.py --root /data/ocgf run              runs every job it can; stops at a gate or failure
+#   python scripts/paper_pipeline.py --root /data/ocgf approve prep_review
+#   python scripts/paper_pipeline.py --root /data/ocgf approve epochs --value 40
+#
+# Everything lands under <root>/<name>/ (layout: ocgf/pipeline/layout.py). Any setting here may change between runs:
+# a rerun keeps finished jobs whose command is unchanged, adds the jobs of newly enabled runs and seeds, and continues
+# unfinished ones from their checkpoints. Switching an entry off never deletes its outputs.
+name: paper_v1
+commit: null                   # git commit every job must run from; null: the commit of the first run (then pinned)
+
+machine:                       # OS, GPUs and their memory, CPUs and free disk are detected at start (machine.json)
+  gpus: auto                   # auto: every visible GPU; or a list such as [0, 1]. One GPU job per GPU at a time:
+                               # with two GPUs, two seeds train at once
+  cpu_jobs: 2                  # CPU jobs (data-prep, evaluation GT, packages) running beside the GPU jobs
+  net_jobs: 2                  # downloads at once
+  workers: auto                # data-loading workers per GPU job (auto: CPUs / GPU jobs, at most 8)
+  preemptible: false           # true on a spot / pre-emptible machine: training checkpoints every 10 min
+  checkpoint_minutes: 30       # training checkpoints inside epochs this often (also on SIGTERM/SIGINT)
+  min_gpu_gb: 16               # warn below this: batch size 4 was set on 16 GB T4s (the batch never changes)
+  min_free_gb: 40              # no new job starts while the root has less free disk
+
+data:
+  zips: download               # download: whole scan and image_00 zips into inputs/kitti360/zips/ first (resumable,
+                               #   about 165 GB for the seven drives), then data-prep reads them locally
+                               # remote: data-prep reads only the kept frames over HTTP (little disk; slower)
+                               # auto: data-prep decides per zip (download if the disk has room)
+  delete_zips_after_prep: false    # true: delete a drive's two zips once its data-prep is done
+  sources: configs/data_sources/kitti360.yaml           # official download links (repo file)
+  split: configs/splits/kitti360_paper_v1_frames.json   # drives, roles, 2.5 m spacing, revisit exclusions
+  # The official small packages have no links in the repo: place their zips in <root>/<name>/inputs/kitti360/packages/
+  # (calibration, data_poses, data_3d_bboxes, data_3d_semantics; data_2d_semantics.zip stays zipped). The packages
+  # job unpacks them and checks that every drive's calibration, poses, boxes and, for val/test, 3D semantics are found.
+  mtrans_checkpoint: inputs/weights/mtrans_v1/last.pt   # the 50-epoch teacher of record (Kaggle 03-mtrans-teacher)
+  mtrans_checkpoint_sha256: null   # fill in to pin it; null: the hash is recorded at first use
+
+teachers:
+  road_camera: dinov2_vitg14_reg   # road teacher's camera step (notebook 05's default)
+  road_save_parts: true            # keep the LiDAR and camera labels per frame (audit, ablations)
+  detector_every_m: 2.5            # detector frames: every 2.5 m plus every 5 m student frame
+  teacher_quality: true            # the G4 report (detector recall, MTrans IoU) on the val and test drives
+
+training:
+  epochs: null                 # null until the timing gate: `approve epochs --value N` (one value for every run)
+  timing_config: e0_concat     # timed first: one epoch on the four training drives
+  seeds: [0, 1, 2]             # every enabled run, unless the run lists its own `seeds`
+
+evaluation:
+  parts: [val, test]           # val first; test only after the `freeze` gate
+  perturbation_set: configs/eval/e5_h3_v1.yaml          # E5: its enabled entries (initial phase: rings=4, blur=3)
+  e5_runs: [e0_concat, e1_objects, e2_gate, e4_fixed, e4_gate_noq, e4_gate_q]   # runs also evaluated under E5
+  post_hoc: [e1_posthoc]       # also evaluated with the detected boxes subtracted after prediction (E1 baseline)
+  reference: e4_fixed          # aggregation: the arm every other arm is compared with (H3)
+  floor: e0_camera_ipm         # aggregation: the clean camera-only result as the floor under damage
+  qa: 4                        # QA figures per evaluation (clean); 1 under perturbations
+  save_preds: [e0_concat, e2_gate]   # keep per-frame probabilities (test, clean, seed 0) for the qualitative figure
+
+gates:                         # human checks; false skips one (the job then counts as approved)
+  prep_review: true            # after data-prep of every drive: read each 01_prep/<drive>/report/report.md
+  teacher_review: true         # after road labels, evaluation GT and objects: audit numbers and QA images
+  epochs: true                 # after the timing run: choose EPOCHS (approve epochs --value N)
+  freeze: true                 # after every val evaluation: no config changes from here; then the test evaluations
+
+outputs:
+  figures: true                # 10_figures: PDF figures and LaTeX tables (scripts/paper_figures.py)
+  demo: [e2_gate]              # 11_demo: a video of these runs (seed 0) on the first test drive
+  demo_frames: 300
+
+# ---------------------------------------------------------------- run matrix
+# One entry per student config (configs/student/<name>.yaml), trained on the four training drives with every seed,
+# evaluated on val (and on test after `freeze`). enabled: true = core (in the paper), false = optional (switch on
+# while executing; the next run adds its jobs). Object configs pull in the detector and MTrans jobs automatically;
+# the oracle configs the oracle-object jobs. `seeds` on an entry overrides training.seeds.
+runs:
+  # --- E0 baselines (abstract: "unimodal and fusion baselines") --------------------------------------------------
+  e0_camera_ipm:
+    enabled: true    # E0a camera only: flat-plane IPM from the calibration, no LiDAR anywhere. Also the H3 floor
+                     # (fusion under 16-beam LiDAR vs clean camera-only). Needs road labels only
+  e0_lidar:
+    enabled: true    # E0b LiDAR only (pillar encoder). The abstract's second unimodal baseline
+  e0_concat:
+    enabled: true    # E0c simple fusion: camera lifted at the scan's ground + LiDAR, concatenated. Fusion baseline,
+                     # the 'concat' arm of the H3 table
+  # --- E1 / E2: objects (H1; the title's "Object-Aware") -------------------------------------------------------
+  e1_posthoc:
+    enabled: true    # E1 baseline arm: simple fusion trained on box-aware occupancy targets, evaluated with the
+                     # detected boxes subtracted after prediction (evaluation.post_hoc). Needs detector + MTrans
+  e1_objects:
+    enabled: true    # E1 object arm (= E2 concat arm): object channels as input, boxes as occluders, box targets
+  e2_gate:
+    enabled: true    # E2, the full model (OCGF): learned per-cell gate from Q and the object channels. Main result
+  # --- E4: confidence-aware fusion (H3 findings; no objects) -------------------------------------------------
+  e4_fixed:
+    enabled: true    # fixed 0.5/0.5 fusion: the H3 reference arm
+  e4_gate_noq:
+    enabled: true    # learned gate without the reliability channels Q
+  e4_gate_q:
+    enabled: true    # learned gate with Q: does Q help on clean and damaged inputs?
+  # --- optional ------------------------------------------------------------------------------------------------
+  e3_oracle2d_mtrans:
+    enabled: false   # E3 ORACLE: MTrans on ground-truth 2D boxes (the detector's cost). Ground truth as input:
+                     # an upper bound only, labelled ORACLE everywhere. Adds the oracle-object and MTrans-oracle jobs
+  e3_gt3d:
+    enabled: false   # E3 ORACLE: the ground-truth 3D boxes as the object input (MTrans's cost). Upper bound only
+  t1_quality0:
+    enabled: false   # pseudo-label threshold ablation: no confidence filter (strict_quality 0; main model 0.3).
+                     # Abstract: "confidence-filtered pseudo-labels"; H2. Own records folder
+  t1_quality05:
+    enabled: false   # pseudo-label threshold ablation: strict_quality 0.5
+  a2_flat_plane:
+    enabled: false   # lifting ablation A2: camera features sampled at the calibrated plane, not the scan's ground
+  a1_lidar_anchored:
+    enabled: false   # lifting ablation A1: camera features at the LiDAR points' pixels
+  a3_vis_lidar_only:
+    enabled: false   # lifting ablation A3: visibility without box occluders. Own records folder
+  s3_no_consistency:
+    enabled: false   # S3: the main model without the self-supervised consistency terms (cross-modal, temporal)

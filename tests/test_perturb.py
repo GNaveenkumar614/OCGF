@@ -73,3 +73,19 @@ def test_the_inference_dataset_recomputes_inputs_from_the_perturbed_scan():
     sparse = ScanFrames(seq, [0], perturb={"rings": 4})[0]
     assert len(sparse["pt_feats"]) < 0.3 * len(clean["pt_feats"])
     assert sparse["Q_geo"][0].sum() < clean["Q_geo"][0].sum()           # fewer points per cell in Q
+
+
+def test_the_h3_perturbation_set_starts_with_16_beam_lidar_and_blur(tmp_path):
+    from pathlib import Path
+    from ocgf.evaluation.perturb import perturbation_set
+    repo = Path(__file__).resolve().parents[1]
+    assert perturbation_set(repo / "configs" / "eval" / "e5_h3_v1.yaml") == ["rings=4", "blur=3"]
+    bad = tmp_path / "bad.yaml"
+    for text, match in (("perturbations:\n  - {spec: 'rings=4', enabled: true}\n  - {spec: 'rings=4', enabled: false}\n",
+                         "twice"),
+                        ("perturbations:\n  - {spec: 'rings=4'}\n", "exactly"),
+                        ("perturbations:\n  - {spec: 'ring=4', enabled: true}\n", "unknown perturbation"),
+                        ("name: x\n", "no 'perturbations'")):
+        bad.write_text(text)
+        with pytest.raises(ValueError, match=match):
+            perturbation_set(bad)

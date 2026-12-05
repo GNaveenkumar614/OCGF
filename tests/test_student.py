@@ -161,6 +161,88 @@ def test_training_smoke_checkpoint_and_resume(tmp_path):
     assert json.loads((out / "ckpt" / "progress.json").read_text()) == {"epoch": 1, "epochs": 2}
 
 
+class StopAt:
+    """A stop signal that fires when the training log reaches a given step (as SIGTERM would)."""
+
+    def __init__(self, marker):
+        self.marker, self.received = marker, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def log(self, message):
+        if self.marker in message:
+            self.received = "SIGTERM"
+
+
+def _seeded_model():
+    torch.manual_seed(0)
+    return small_model("concat")
+
+
+def test_a_run_stopped_inside_an_epoch_resumes_at_that_step_and_ends_with_the_same_weights(tmp_path):
+    cfg = TrainConfig(epochs=2, batch_size=2, num_workers=0, amp=False, log_every=1, warmup_steps=1)
+    whole = train(_seeded_model(), Synthetic(8), None, cfg, LossWeights(), tmp_path / "whole", log=lambda m: None)
+    assert whole["finished"]
+
+    out, stop = tmp_path / "stopped", StopAt("epoch 0 step 1/4")
+    first = train(_seeded_model(), Synthetic(8), None, cfg, LossWeights(), out, log=stop.log, stop=stop)
+    assert first["stopped_for_signal"] == "SIGTERM" and not first["finished"]
+    ckpt = torch.load(out / "ckpt" / "last.pt", weights_only=False)
+    assert ckpt["partial"]["epoch"] == 0 and ckpt["partial"]["step"] == 2 and ckpt["epoch"] == -1
+    assert not (out / "ckpt" / "progress.json").exists() and not (out / "metrics.jsonl").exists()
+    lines = []
+    second = train(small_model("concat"), Synthetic(8), None, cfg, LossWeights(), out, log=lines.append)
+    assert second["finished"] and any("epoch 0 at step 2 of 4" in l for l in lines)
+    a = torch.load(tmp_path / "whole" / "ckpt" / "last.pt", weights_only=False)["model"]
+    b = torch.load(out / "ckpt" / "last.pt", weights_only=False)["model"]
+    assert all(torch.allclose(a[k].float(), b[k].float(), atol=1e-6) for k in a)       # the same frames, the same steps
+    import json
+    rows = [json.loads(l) for l in (out / "metrics.jsonl").read_text().splitlines()]
+    ref = [json.loads(l) for l in (tmp_path / "whole" / "metrics.jsonl").read_text().splitlines()]
+    assert [r["train"]["loss"] for r in rows] == pytest.approx([r["train"]["loss"] for r in ref], abs=1e-5)
+
+
+def test_each_epoch_order_depends_only_on_seed_and_epoch():
+    from ocgf.training.train import EpochSampler
+    s = EpochSampler(10, seed=3)
+    s.set_epoch(1)
+    order = list(s)
+    s.set_epoch(1, start=4)
+    assert list(s) == order[4:] and len(s) == 6
+    assert EpochSampler(10, seed=3).order(1) == order and EpochSampler(10, seed=3).order(2) != order
+
+
+def test_an_unreadable_last_checkpoint_falls_back_to_the_previous_one(tmp_path):
+    cfg = TrainConfig(epochs=2, batch_size=2, num_workers=0, amp=False, log_every=1, warmup_steps=1)
+    out = tmp_path / "run"
+    train(_seeded_model(), Synthetic(4), None, cfg, LossWeights(), out, log=lambda m: None)
+    assert (out / "ckpt" / "prev.pt").exists()                       # epoch 0 kept when epoch 1 was saved
+    (out / "ckpt" / "last.pt").write_bytes(b"truncated")
+    lines = []
+    more = TrainConfig(**{**cfg.to_dict(), "epochs": 3})
+    res = train(small_model("concat"), Synthetic(4), None, more, LossWeights(), out, log=lines.append)
+    assert any("cannot be read" in l for l in lines) and any("1 of 3 epochs done" in l for l in lines)
+    assert res["finished"]
+
+
+def test_resuming_with_another_configuration_is_refused_but_run_control_may_change(tmp_path):
+    cfg = TrainConfig(epochs=1, batch_size=2, num_workers=0, amp=False, log_every=1, warmup_steps=1)
+    out, conf = tmp_path / "run", {"model": {"mode": "concat"}, "train": {"epochs": 1, "lr": 1e-3}}
+    train(_seeded_model(), Synthetic(4), None, cfg, LossWeights(), out, run_info={"config": conf}, log=lambda m: None)
+    longer = {"model": {"mode": "concat"}, "train": {"epochs": 2, "lr": 1e-3, "checkpoint_minutes": 5}}
+    more = TrainConfig(**{**cfg.to_dict(), "epochs": 2})
+    assert train(small_model("concat"), Synthetic(4), None, more, LossWeights(), out, run_info={"config": longer},
+                 log=lambda m: None)["finished"]
+    other = {"model": {"mode": "ocgf"}, "train": {"epochs": 3, "lr": 1e-3}}
+    with pytest.raises(RuntimeError, match="another configuration"):
+        train(small_model("concat"), Synthetic(4), None, TrainConfig(**{**cfg.to_dict(), "epochs": 3}), LossWeights(),
+              out, run_info={"config": other}, log=lambda m: None)
+
+
 def test_lidar_anchored_lifting_averages_the_features_at_each_cells_points():
     from ocgf.models.camera import lift_at_points
     h, w = 8, 16

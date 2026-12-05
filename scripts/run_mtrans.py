@@ -42,6 +42,7 @@ def main(argv=None):
     p.add_argument("--stage-dir", type=Path, help="KITTI: copy images and calib here first (slow input mounts)")
     p.add_argument("--threads", type=int, default=32, help="parallel readers for staging and the point cache")
     p.add_argument("--splits-dir", type=Path, default=KITTI_SPLITS, help="folder with train.txt and val.txt (tests)")
+    p.add_argument("--resume", action="store_true", help="continue after the last finished chunk of frames")
     args = p.parse_args(argv)
 
     detections = read_detections(args.detections)
@@ -61,7 +62,7 @@ def main(argv=None):
     frames = ProjectedFrames(source, args.cache)
     frames.warm(fids, args.threads)
     summary = infer(model, meta, frames, objects, args.out, args.batch_size,
-                    args.min_points, args.num_workers)
+                    args.min_points, args.num_workers, resume=args.resume)
     write_manifest(args.out.with_suffix(".manifest.json"), teacher="mtrans", checkpoint=args.checkpoint.name,
                    checkpoint_sha256=sha256_file(args.checkpoint), epoch=meta["epoch"], classes=meta["classes"],
                    anchors=meta["anchors"], detections=args.detections.name, box_source=args.box_source,

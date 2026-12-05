@@ -1,0 +1,7 @@
+# Pseudo-label threshold ablation (2026-12-05; abstract: "confidence-filtered pseudo-labels", H2): the main model (E2
+# gate) with a stricter filter, strict_quality 0.5 (the main model: 0.3, bev_targets_v1.yaml). Its records differ, so it
+# gets its own records folder (records_key).
+base: e2_gate.yaml
+targets_override:
+  targets:
+    strict_quality: 0.5

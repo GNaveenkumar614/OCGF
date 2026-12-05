@@ -28,7 +28,8 @@ python -m venv .venv
 .venv\Scripts\python -m pytest
 ```
 
-Training and teacher inference run on Kaggle GPUs.
+Training and teacher inference run on Kaggle GPUs during development. The final paper run goes on one GPU machine
+through `scripts/paper_pipeline.py`: see [docs/paper_pipeline.md](docs/paper_pipeline.md).
 
 ## Data
 

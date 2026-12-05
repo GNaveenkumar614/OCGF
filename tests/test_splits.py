@@ -4,13 +4,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from ocgf.datasets.splits import content_hash, distance_split, from_ranges, to_ranges
+from ocgf.datasets.splits import (content_hash, distance_split, drive_settings, from_ranges, part_frames,
+                                  revisit_exclusions, to_ranges)
 
 SPLIT_DIR = Path(__file__).resolve().parents[1] / "configs" / "splits"
 # Pinned contents of the frozen splits. A change here must be a deliberate, reviewed decision.
 FROZEN = {
     "kitti360_d0000_dev_v1": "b86b396f77d0d46d11957ec2ec2dde6655b4d0ce6dc2ecbca1617b2ab989fc11",
 }
+# kitti360_paper_v1_frames (2026-12-05): the val/test frames dropped as revisits of a train drive's route
+PAPER_EXCLUDE_SHA256 = "ac410af832f0b1f95f003930e60851c341849c8fa7a2c3868e3b8de675e09b66"
 
 
 def index_along(xy, usable=None):
@@ -85,3 +88,41 @@ def test_frozen_splits_never_change(name):
     assert FROZEN[name] == record["content_sha256"], "frozen split changed: make a new version instead"
     frames = np.concatenate(list(splits.values()))
     assert len(frames) == len(set(frames.tolist())), "a frame is in two splits"
+
+
+def test_paper_run_split_keeps_the_drives_and_pins_its_revisit_exclusions():
+    base = json.loads((SPLIT_DIR / "kitti360_paper_v1.json").read_text())
+    run = json.loads((SPLIT_DIR / "kitti360_paper_v1_frames.json").read_text())
+    assert all(run[k] == base[k] for k in ("train", "val", "test", "unused")) and run["base"] == base["name"]
+    assert set(run["exclude"]) <= set(base["val"] + base["test"])        # train frames are never dropped
+    exclude = {s: from_ranges(r) for s, r in run["exclude"].items()}
+    assert content_hash(exclude) == run["exclude_sha256"], "the split file was edited by hand"
+    assert run["exclude_sha256"] == PAPER_EXCLUDE_SHA256, "paper split changed: make a new version instead"
+    roles = {s: drive_settings(run, s)["role"] for s in run["drives"]}
+    assert roles == {**{s: "train" for s in base["train"]}, **{s: "val" for s in base["val"]},
+                     **{s: "test" for s in base["test"]}}
+    # one frame every 2.5 m on every drive, 0000 included (2026-12-05: the final run prepares 0000 again)
+    assert {drive_settings(run, s)["keep_every_m"] for s in base["train"] + base["val"] + base["test"]} == {2.5}
+    with pytest.raises(KeyError, match="not a drive"):
+        drive_settings(run, base["unused"][0])
+
+
+def test_revisit_exclusions_drop_held_out_frames_near_any_train_route():
+    road = lambda y0, n: (np.arange(n), np.column_stack([np.arange(n, dtype=float) * 5.0, np.full(n, y0)]))
+    routes = {"tr": road(0.0, 100), "va": road(30.0, 100), "te": road(500.0, 100)}
+    routes["va"] = (np.arange(100), np.vstack([routes["va"][1][:50], routes["va"][1][50:] + [0.0, 200.0]]))
+    exclude, report = revisit_exclusions(routes, ["tr"], ["va", "te"], revisit_m=50.0)
+    assert exclude["va"] == [[0, 49]] and exclude["te"] == []              # only the stretch 30 m from the train road
+    assert report["va"] == {"frames": 100, "excluded": 50, "share": 0.5, "nearest_train_m": 30.0}
+
+
+def test_part_frames_apply_frame_ranges_drive_parts_and_exclusions():
+    frames = np.arange(0, 100, 5)
+    starter = {"sequence": "d0", "splits": {"train": [[0, 49]], "val": [[60, 79]]}}
+    assert part_frames(starter, "d0", "val", frames).tolist() == [60, 65, 70, 75]
+    assert part_frames(starter, "d6", "val", frames).size == 0 and part_frames(starter, "d0", "test", frames).size == 0
+    paper = {"train": ["d0"], "val": ["d6"], "test": ["d9"], "exclude": {"d6": [[0, 22]]}}
+    assert part_frames(paper, "d0", "train", frames).tolist() == frames.tolist()
+    assert part_frames(paper, "d6", "val", frames).tolist() == frames[frames > 22].tolist()
+    assert part_frames(paper, "d9", "test", frames).tolist() == frames.tolist()
+    assert part_frames(paper, "d0", "val", frames).size == 0

@@ -11,7 +11,8 @@
 
 Frames: the road-labelled frames in the split's train part (and its val part, for a loss against the teachers' labels
 that only shows convergence). The split is frame-level for one drive (kitti360_d0000_dev_v1: starter phase, debugging
-only) or drive-level (kitti360_paper_v1). BEV records are built for any frame that has none yet; a records folder
+only) or drive-level (kitti360_paper_v1_frames for the paper runs: its four training drives; val/test frames near a
+training route are excluded). BEV records are built for any frame that has none yet; a records folder
 holds one configuration only (inputs, targets, object file). With objects (the config's `objects:` switches),
 --objects is searched for each drive's MTrans object file. Writes train.log, metrics.jsonl, ckpt/last.pt and
 manifest.json (resolved config, seed, git commit, frames, object file) to --out; the same command again resumes.
@@ -29,13 +30,14 @@ from ocgf.datasets.bev_inputs import bev_inputs
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, prepared_drive
 from ocgf.datasets.objects import read_object_file
-from ocgf.datasets.splits import from_ranges
+from ocgf.datasets.splits import part_frames
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.models.student import Student
 from ocgf.training.data import StudentFrames, previous_frames
 from ocgf.training.experiment import load_config, resolve
 from ocgf.training.targets import build_targets, read_road_label, save_record
 from ocgf.training.train import seed_everything, train
+from ocgf.utils.atomic import remove_stale_tmp
 from ocgf.utils.provenance import write_manifest
 from ocgf.utils.staging import parallel_copy
 
@@ -49,13 +51,6 @@ def file_logger(path: Path):
         with open(path, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}\n")
     return log
-
-
-def split_frames(split: dict, sequence: str, part: str) -> np.ndarray | None:
-    """Frames of `sequence` in the split's part: an array (frame-level split), None for all (drive-level), or empty."""
-    if "splits" in split:
-        return from_ranges(split["splits"][part]) if split.get("sequence") == sequence else np.zeros(0, np.int64)
-    return None if sequence in split.get(part, []) else np.zeros(0, np.int64)
 
 
 def find_label_dir(root: Path, sequence: str) -> Path:
@@ -78,6 +73,7 @@ def ensure_records(seq, frames, label_dir: Path, rec_dir: Path, res, objects, ob
     stage_dir, the road labels are copied there first with parallel readers (read one by one from /kaggle/input they
     took about 1 s each)."""
     rec_dir.mkdir(parents=True, exist_ok=True)
+    remove_stale_tmp(rec_dir)                             # records are written atomically; a killed run leaves .tmp
     uses_boxes = res.inputs.box_occluders or res.targets.box_targets
     want = {"bev_inputs": res.inputs.to_dict(), "targets": res.targets.to_dict(),
             "objects": obj_src if uses_boxes else None}
@@ -126,6 +122,9 @@ def main(argv=None):
     p.add_argument("--batch-size", type=int)
     p.add_argument("--workers", type=int)
     p.add_argument("--time-budget-hours", type=float, help="stop cleanly before this many hours (resume later)")
+    p.add_argument("--checkpoint-minutes", type=float, help="also checkpoint inside epochs this often (0: epoch ends)")
+    p.add_argument("--records-only", action="store_true", help="build the BEV records of the frames, then stop "
+                   "(the paper pipeline builds each records folder once, before the runs that share it)")
     p.add_argument("--backbone", help="override the model backbone (e.g. stub)")
     p.add_argument("--max-frames", type=int, help="use at most this many train frames per drive (trials)")
     p.add_argument("--device")
@@ -136,7 +135,7 @@ def main(argv=None):
     if args.seed is not None:
         cfg["seed"] = args.seed
     for key, val in (("epochs", args.epochs), ("batch_size", args.batch_size), ("num_workers", args.workers),
-                     ("time_budget_hours", args.time_budget_hours)):
+                     ("time_budget_hours", args.time_budget_hours), ("checkpoint_minutes", args.checkpoint_minutes)):
         if val is not None:
             cfg["train"][key] = val
     if args.backbone:
@@ -148,7 +147,7 @@ def main(argv=None):
     if res.uses_objects and args.objects is None:
         sys.exit(f"the config uses objects {res.switches}: pass --objects (where the MTrans object files are)")
     seed_everything(seed)               # the initial weights follow the seed too
-    model = Student(res.model)          # first: the backbone download fails in seconds, not after staging and records
+    model = None if args.records_only else Student(res.model)   # first: a failed backbone download stops in seconds
 
     split = json.loads(args.split.read_text())
     if args.dataset_map:
@@ -163,8 +162,7 @@ def main(argv=None):
         labelled = np.array(sorted(int(f.stem) for f in label_dir.glob("*.npz")), np.int64)
         parts = {}
         for part in ("train", "val"):
-            allowed = split_frames(split, seq.sequence, part)
-            parts[part] = labelled if allowed is None else labelled[np.isin(labelled, allowed)]
+            parts[part] = part_frames(split, seq.sequence, part, labelled)
         parts["train"] = parts["train"][: args.max_frames]
         frames_info[seq.sequence] = {k: len(v) for k, v in parts.items()}
         needed = np.concatenate([parts["train"], parts["val"]]).astype(int).tolist()
@@ -193,6 +191,8 @@ def main(argv=None):
         rec_dir = args.records / seq.sequence
         ensure_records(seq, needed, label_dir, rec_dir, res, objects, obj_src, log,
                        args.stage_dir / "road_labels" / seq.sequence if args.stage_dir else None, args.threads)
+        if args.records_only:
+            continue
         plane = res.inputs.ground.plane
         model_objects = objects if res.model.objects else None
         for part, sets in (("train", train_sets), ("val", val_sets)):
@@ -204,6 +204,9 @@ def main(argv=None):
                 sets.append(StudentFrames(seq, parts[part], rec_dir, plane=plane, objects=model_objects,
                                           obj_cfg=res.objects, prev=prev))
     log(f"frames per drive: {frames_info}")
+    if args.records_only:
+        log(f"records built in {args.records}; no training (--records-only)")
+        return
     if not train_sets:
         sys.exit("no training frames: check --split, --road-labels and --sequence")
     train_set = torch.utils.data.ConcatDataset(train_sets)

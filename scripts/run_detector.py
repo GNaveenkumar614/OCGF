@@ -30,6 +30,7 @@ def main(argv=None):
     p.add_argument("--max-size", type=int, default=2400)
     p.add_argument("--score-floor", type=float, default=0.05)
     p.add_argument("--max-images", type=int, help="per source, for a quick trial")
+    p.add_argument("--resume", action="store_true", help="continue each source from its progress checkpoint")
     args = p.parse_args(argv)
 
     detector = Detector(min_size=args.min_size, max_size=args.max_size, score_floor=args.score_floor)
@@ -46,7 +47,7 @@ def main(argv=None):
         frames = kitti360_frames(seq, args.every_m)[: args.max_images]
         items = [(seq.fid(int(f)), int(f)) for f in frames]
         sources[f"kitti360/{seq_name}"] = run_source(detector, items, seq.image, args.out, "kitti360", seq_name,
-                                                     args.batch_size)
+                                                     args.batch_size, resume=args.resume)
     write_manifest(args.out / "manifest.json", teacher="detector2d", settings=detector.settings,
                    weights_sha256=detector.weights_sha256(), mapping=COCO_TO_OURS, every_m=args.every_m, sources=sources)
     print(f"wrote {args.out}")
