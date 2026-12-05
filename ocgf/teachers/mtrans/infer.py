@@ -10,12 +10,15 @@ the 3D IoU: a quality estimate, not a calibrated probability, and never rescaled
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from ...datasets.ids import parse_frame_id
+from ...utils.atomic import write_text
+from ...utils.progress import clear_progress, items_key, load_progress, save_progress
 from .data import ObjectDataset, ProjectedFrames, build_records, make_loader, to_device
 from .model import MTrans
 from .ops import to_attrdict
@@ -52,10 +55,9 @@ class Kitti360Frames:
         return self._get(fid)[0].camera
 
 
-@torch.no_grad()
-def infer(model: MTrans, meta: dict, frames: ProjectedFrames, objects: dict, out_file, batch_size: int = 32,
-          min_points: int = 1, num_workers: int = 0, log=print) -> dict:
-    """objects: {fid: objects} from data.detection_objects (2D boxes in our classes). Writes out_file (JSON lines)."""
+def _rows(model: MTrans, meta: dict, frames: ProjectedFrames, objects: dict, batch_size: int, min_points: int,
+          num_workers: int, log) -> list[str]:
+    """The JSON lines of the given frames' objects."""
     classes, d = tuple(meta["classes"]), meta["data_config"]
     device = next(model.parameters()).device
     records = build_records(frames, objects, classes, keep_all=True, log=log)
@@ -72,18 +74,58 @@ def infer(model: MTrans, meta: dict, frames: ProjectedFrames, objects: dict, out
         done += len(idx)
         if log and done % (batch_size * 50) < batch_size:
             log(f"  {done}/{len(runnable)} objects")
+    lines = []
+    for r, box, cf in zip(records, boxes, conf):
+        ok = bool(np.isfinite(cf))
+        lines.append(json.dumps({"fid": r["fid"], "cls": r["cls"], "score_2d": round(r["score"], 4),
+                                 "box_2d": [round(v, 2) for v in r["box_2d"]], "n_points": r["n_points"],
+                                 "box": [round(float(v), 4) for v in box] if ok else None,
+                                 "conf_iou_raw": round(float(cf), 4) if ok else None,
+                                 "status": "ok" if ok else "too_few_points"}) + "\n")
+    return lines
 
+
+@torch.no_grad()
+def infer(model: MTrans, meta: dict, frames: ProjectedFrames, objects: dict, out_file, batch_size: int = 32,
+          min_points: int = 1, num_workers: int = 0, log=print, resume: bool = False,
+          chunk_frames: int = 500) -> dict:
+    """objects: {fid: objects} from data.detection_objects (2D boxes in our classes). Writes out_file (JSON lines).
+
+    Frames run in chunks of chunk_frames; each chunk's lines are appended and flushed, then recorded in
+    <out_file>.progress.npz. resume: continue after the last recorded chunk (lines of a chunk cut short are dropped
+    and the chunk runs again). The progress file is removed when every frame is done."""
     out_file = Path(out_file)
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_file, "w") as f:
-        for r, box, cf in zip(records, boxes, conf):
-            ok = bool(np.isfinite(cf))
-            f.write(json.dumps({"fid": r["fid"], "cls": r["cls"], "score_2d": round(r["score"], 4),
-                                "box_2d": [round(v, 2) for v in r["box_2d"]], "n_points": r["n_points"],
-                                "box": [round(float(v), 4) for v in box] if ok else None,
-                                "conf_iou_raw": round(float(cf), 4) if ok else None,
-                                "status": "ok" if ok else "too_few_points"}) + "\n")
-    summary = {"objects": len(records), "with_3d_box": len(runnable), "too_few_points": len(records) - len(runnable),
+    fids = list(objects)
+    progress = out_file.with_name(out_file.name + ".progress.npz")
+    key = items_key(fids, meta.get("epoch"), min_points, list(meta["classes"]))
+    finished = []
+    if resume and (saved := load_progress(progress, key)) is not None:
+        finished = list(saved[0]["done"])
+        keep = set(finished)
+        lines = [l for l in out_file.read_text().splitlines(keepends=True) if json.loads(l)["fid"] in keep] \
+            if out_file.exists() else []
+        write_text(out_file, "".join(lines))
+        log(f"resumed: {len(finished)} of {len(fids)} frames done")
+    else:
+        write_text(out_file, "")
+    done_set = set(finished)
+    todo = [f for f in fids if f not in done_set]
+    for start in range(0, len(todo), chunk_frames):
+        chunk = todo[start:start + chunk_frames]
+        lines = _rows(model, meta, frames, {f: objects[f] for f in chunk}, batch_size, min_points, num_workers, log)
+        with open(out_file, "a") as f:
+            f.writelines(lines)
+            f.flush()
+            os.fsync(f.fileno())
+        finished += chunk
+        save_progress(progress, key, {"done": finished})
+        if len(todo) > chunk_frames:
+            log(f"  {len(finished)}/{len(fids)} frames done")
+    clear_progress(progress)
+    rows = [json.loads(l) for l in out_file.read_text().splitlines() if l.strip()]
+    with_box = sum(r["status"] == "ok" for r in rows)
+    summary = {"objects": len(rows), "with_3d_box": with_box, "too_few_points": len(rows) - with_box,
                "frames": len(objects)}
     log(f"wrote {out_file}: {summary}")
     return summary

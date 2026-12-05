@@ -9,6 +9,10 @@ Frames: usable frames sampled every 5 m (--all-frames: every stored usable frame
 reuses the previous frame's road prototype). Writes <out>/<sequence>/<frame>.npz, frames.jsonl (status, wheel pairs,
 audit counts), manifest.json and qa/<frame>.png. Frames with KITTI-360 2D semantics are audited against them (road =
 label 7); the audit is reported, never used to train or tune.
+
+--resume continues an interrupted run from <out>/<sequence>/_progress.npz, saved every --checkpoint-every frames: the
+rows and audit counts so far and the camera step's road prototype, which carries over from frame to frame, so the
+frames after the checkpoint are labelled as an uninterrupted run would label them. The file is removed at the end.
 """
 import argparse
 import json
@@ -25,6 +29,8 @@ from ocgf.geometry.projection import project
 from ocgf.teachers.road.config import RoadConfig
 from ocgf.teachers.road.label import N_RINGS, audit_counts, audit_summary, label_frame, save_result
 from ocgf.teachers.road.trajectory import future_path, path_positions
+from ocgf.utils.atomic import write_text
+from ocgf.utils.progress import clear_progress, items_key, load_progress, save_progress
 from ocgf.utils.provenance import write_manifest
 
 REPO = Path(__file__).resolve().parents[1]
@@ -78,6 +84,8 @@ def main(argv=None):
     p.add_argument("--device")
     p.add_argument("--stage-dir", type=Path, help="copy the selected frames' scans, images and 2D semantics here first")
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--resume", action="store_true", help="continue from the last progress checkpoint, if it matches")
+    p.add_argument("--checkpoint-every", type=int, default=25, help="frames between progress checkpoints")
     args = p.parse_args(argv)
 
     import yaml
@@ -107,8 +115,23 @@ def main(argv=None):
     print(f"{seq.sequence}: {len(frames)} frames, camera step: {camera_model or 'none'} -> {out}", flush=True)
 
     prototype, rows, counts = None, [], {k: np.zeros(3, np.int64) for k in ("label", "lidar", "camera")}
+    progress_file, start = out / "_progress.npz", 0
+    progress_key = items_key([int(f) for f in frames], seq.sequence, camera_model, cfg.to_dict(), args.save_parts)
+    if args.resume and (saved := load_progress(progress_file, progress_key)) is not None:
+        state, arrays = saved
+        start, rows = int(state["done"]), state["rows"]
+        counts = {k: np.array(v, np.int64) for k, v in state["counts"].items()}
+        if "prototype" in arrays and features_fn is not None:
+            prototype = features_fn.torch.from_numpy(arrays["prototype"]).to(features_fn.device)
+        print(f"resumed: {start} of {len(frames)} frames done (checkpoint {progress_file})", flush=True)
+
+    def checkpoint(done):
+        extra = {"prototype": prototype.detach().float().cpu().numpy()} if prototype is not None else {}
+        save_progress(progress_file, progress_key, {"done": done, "rows": rows,
+                                           "counts": {k: v.tolist() for k, v in counts.items()}}, **extra)
+
     t0 = time.time()
-    for k, frame in enumerate(frames, start=1):
+    for k, frame in enumerate(frames[start:], start=start + 1):
         frame = int(frame)
         points, image = seq.points(frame), seq.image(frame)
         path = future_path(frame, pframes, positions, seq.T_world_lidar(frame), cfg.trajectory_length)
@@ -127,15 +150,18 @@ def main(argv=None):
         rows.append(row)
         if frame in qa:
             draw_qa(out / "qa" / f"{frame:010d}.png", seq.fid(frame), image, points, result, seq.camera, semantic)
+        if k % args.checkpoint_every == 0:
+            checkpoint(k)
         if k % 100 == 0 or k == len(frames):
-            print(f"  {k}/{len(frames)} frames, {(time.time() - t0) / k:.2f} s per frame", flush=True)
+            print(f"  {k}/{len(frames)} frames, {(time.time() - t0) / max(k - start, 1):.2f} s per frame", flush=True)
 
-    (out / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_text(out / "frames.jsonl","".join(json.dumps(r) + "\n" for r in rows))
     statuses = {s: sum(r["status"] == s for r in rows) for s in ("ok", "no_trajectory", "no_path", "rings")}
     audit = {name: audit_summary(c) for name, c in counts.items() if c.sum()}
     write_manifest(out / "manifest.json", teacher="road", sequence=seq.sequence, config=cfg.to_dict(),
                    camera_model=camera_model, frames=len(rows), statuses=statuses, audit_vs_2d_semantics=audit,
                    n_rings=N_RINGS)
+    clear_progress(progress_file)                       # finished: the manifest now marks the drive as done
     print(f"done: {statuses}; audit vs KITTI-360 2D road: " + json.dumps({k: v['iou'] for k, v in audit.items()}))
 
 

@@ -32,10 +32,11 @@ def main(argv=None):
                                                       "paper drives other than 0000; default: every frame)")
     p.add_argument("--max-frames", type=int, help="stop after this many kept frames (for a quick trial)")
     p.add_argument("--dev-frames", type=int, default=50, help="0: no dev sample (only drive 0000 needs one)")
+    p.add_argument("--resume", action="store_true", help="keep the finished scan/image stages of an earlier run")
     args = p.parse_args(argv)
     run_all(PrepConfig(sequence=args.sequence, input_root=args.input_root, out_dir=args.out, scratch_dir=args.scratch,
                        sources=args.sources, role=args.role, keep_every_m=args.keep_every_m, mode=args.mode,
-                       max_frames=args.max_frames, dev_frames=args.dev_frames))
+                       max_frames=args.max_frames, dev_frames=args.dev_frames, resume=args.resume))
 
 
 if __name__ == "__main__":

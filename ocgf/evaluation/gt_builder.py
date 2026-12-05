@@ -40,6 +40,7 @@ from ..geometry.projection import project
 from ..geometry.raster import box_cells
 from ..geometry.transforms import invert_rigid
 from ..geometry.viewshed import above_lowest_beam, viewshed
+from ..utils.atomic import save_npz
 
 CORE_LAYERS = ("ground_z", "ground_class", "labelled", "occupied", "obstacle", "observed_lidar", "observed_cam")
 LAYERS = CORE_LAYERS + ("moving", "object_shadow")
@@ -203,8 +204,7 @@ def free_space(layers: dict, drivable=(ROAD,)) -> np.ndarray:
 
 
 def save_layers(path, layers: dict) -> None:
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(path, **{k: layers[k] for k in LAYERS if k in layers})
+    save_npz(path, **{k: layers[k] for k in LAYERS if k in layers})          # atomic (resumable builds)
 
 
 def load_layers(path) -> dict:

@@ -8,6 +8,8 @@
 Frames: usable frames inside a semantic window, sampled every 5 m (--all-frames: every stored usable frame); with
 --split and --parts, only the frames in those parts of a frame-level split (starter phase: drive 0000's val and test).
 Writes <out>/<sequence>/<frame>.npz, summary.jsonl (per-frame shares), manifest.json and qa/<frame>.png.
+--resume keeps every frame file that is complete (all current layers) and builds the rest; a semantic window whose
+frames are all done is not even loaded. Frame files are written atomically, so a stopped run leaves no partial file.
 """
 import argparse
 import json
@@ -21,10 +23,11 @@ from matplotlib.figure import Figure
 from ocgf.datasets.kitti360 import Kitti360Sequence
 from ocgf.datasets.kitti360_labels import GROUND_SURFACES, LABEL_NAMES, ROAD
 from ocgf.datasets.locate import describe_prepared, prepared_drive
-from ocgf.evaluation.gt_builder import (LAYERS, OCCUPIED_CLASSES, GTConfig, build_frame_gt, free_space, load_window,
-                                        save_layers, settings)
+from ocgf.evaluation.gt_builder import (LAYERS, OCCUPIED_CLASSES, GTConfig, build_frame_gt, free_space, load_layers,
+                                        load_window, save_layers, settings)
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.geometry.projection import project
+from ocgf.utils.atomic import npz_ok, remove_stale_tmp, write_text
 from ocgf.utils.provenance import write_manifest
 from ocgf.utils.staging import parallel_copy
 
@@ -104,6 +107,7 @@ def main(argv=None):
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--split", type=Path, help="frame-level split JSON (e.g. configs/splits/kitti360_d0000_dev_v1.json)")
     p.add_argument("--parts", nargs="+", default=["val", "test"], help="with --split: the parts to build")
+    p.add_argument("--resume", action="store_true", help="keep complete frame files, build the rest")
     args = p.parse_args(argv)
 
     if args.dataset_map:
@@ -131,6 +135,7 @@ def main(argv=None):
     windows = sorted({(int(idx["window_start"][i]), int(idx["window_end"][i])) for i in np.flatnonzero(sel)})
     out = args.out / seq.sequence
     out.mkdir(parents=True, exist_ok=True)
+    remove_stale_tmp(out)
     semantics3d = Path(seq.paths["semantics3d"])
     if args.stage_dir:
         local = args.stage_dir / seq.sequence
@@ -141,22 +146,31 @@ def main(argv=None):
     qa = set(frames[np.linspace(0, len(frames) - 1, min(args.qa, len(frames))).astype(int)].tolist()) if len(frames) else set()
     print(f"{seq.sequence}: {len(frames)} frames in {len(windows)} semantic windows -> {out}", flush=True)
 
-    t0, summaries = time.time(), []
+    t0, summaries, kept = time.time(), [], 0
     for ws, we in windows:
-        static, dynamic = load_window(semantics3d, ws, we)
         in_window = frames[(idx["window_start"][sel] == ws) & (idx["window_end"][sel] == we)]
+        done = {int(f) for f in in_window if args.resume and npz_ok(out / f"{int(f):010d}.npz", LAYERS)}
+        static = dynamic = None
         for frame in in_window:
             frame = int(frame)
-            layers = build_frame_gt(grid, seq.T_world_lidar(frame), static, dynamic, frame, seq.gt_boxes(frame),
-                                    seq.camera, cfg)
-            save_layers(out / f"{frame:010d}.npz", layers)
+            if frame in done:
+                layers = load_layers(out / f"{frame:010d}.npz")
+                kept += 1
+            else:
+                if static is None:                         # load the window only if one of its frames needs it
+                    static, dynamic = load_window(semantics3d, ws, we)
+                layers = build_frame_gt(grid, seq.T_world_lidar(frame), static, dynamic, frame, seq.gt_boxes(frame),
+                                        seq.camera, cfg)
+                save_layers(out / f"{frame:010d}.npz", layers)
+                if frame in qa:
+                    draw_qa(out / "qa" / f"{frame:010d}.png", seq, frame, layers, grid)
             summaries.append({"fid": seq.fid(frame), **frame_summary(layers)})
-            if frame in qa:
-                draw_qa(out / "qa" / f"{frame:010d}.png", seq, frame, layers, grid)
         print(f"  window {ws}-{we}: {len(in_window)} frames, {len(summaries)}/{len(frames)} done, "
               f"{(time.time() - t0) / max(len(summaries), 1):.2f} s per frame", flush=True)
 
-    (out / "summary.jsonl").write_text("".join(json.dumps(s) + "\n" for s in summaries))
+    write_text(out / "summary.jsonl", "".join(json.dumps(s) + "\n" for s in summaries))
+    if kept:
+        print(f"resumed: {kept} frames kept from the earlier run, {len(summaries) - kept} built", flush=True)
     mean = {k: round(float(np.mean([s[k] for s in summaries])), 4) for k in summaries[0] if k != "fid"} if summaries else {}
     write_manifest(out / "manifest.json", kind="eval_gt", sequence=seq.sequence, settings=settings(cfg), layers=LAYERS,
                    grid={"x": [grid.x_min, grid.x_max], "y": [grid.y_min, grid.y_max], "res": grid.res},

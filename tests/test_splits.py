@@ -101,8 +101,8 @@ def test_paper_run_split_keeps_the_drives_and_pins_its_revisit_exclusions():
     roles = {s: drive_settings(run, s)["role"] for s in run["drives"]}
     assert roles == {**{s: "train" for s in base["train"]}, **{s: "val" for s in base["val"]},
                      **{s: "test" for s in base["test"]}}
-    assert drive_settings(run, base["train"][0])["keep_every_m"] is None             # drive 0000 keeps every frame
-    assert {drive_settings(run, s)["keep_every_m"] for s in base["train"][1:] + base["val"] + base["test"]} == {2.5}
+    # one frame every 2.5 m on every drive, 0000 included (2026-12-05: the final run prepares 0000 again)
+    assert {drive_settings(run, s)["keep_every_m"] for s in base["train"] + base["val"] + base["test"]} == {2.5}
     with pytest.raises(KeyError, match="not a drive"):
         drive_settings(run, base["unused"][0])
 

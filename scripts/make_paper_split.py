@@ -3,7 +3,8 @@
     python scripts/make_paper_split.py                     # reads data/kitti360_meta/data_poses_oxts.zip
 
 It keeps kitti360_paper_v1's drive assignment (decided 2026-10-18) and adds
-  - "drives": each drive's data-prep settings (role, frame spacing), read by notebook 01;
+  - "drives": each drive's data-prep settings (role, one frame every 2.5 m for every drive, 0000 included: decided
+    2026-12-05 for the final run, which prepares 0000 again), read by notebook 01 and the paper pipeline;
   - "exclude": the val/test frames whose GPS position lies within --revisit-m of any point of a train drive's route
     (the split's revisit rule: 0006 passes 0004/0005 on part of its route), from the OXTS of every frame, so the file
     is frozen before any data-prep or run. tests/test_splits.py pins its hash.
@@ -23,7 +24,7 @@ from ocgf.datasets.splits import content_hash, from_ranges, revisit_exclusions
 
 REPO = Path(__file__).resolve().parents[1]
 EARTH_RADIUS_M = 6378137.0
-FIRST_DRIVE = "2013_05_28_drive_0000_sync"          # prepared first (2026-10-18), keeps every frame
+KEEP_EVERY_M = 2.5        # every paper drive, 0000 included (2026-12-05: the final run prepares 0000 again, like the rest)
 PAIR = re.compile(r"\[\s+(-?\d+),\s+(-?\d+)\s+\]")
 
 
@@ -52,13 +53,7 @@ def build(base: dict, gps: dict, revisit_m: float) -> dict:
     routes = {s: (gps[s][0], local_xy(gps[s][1], gps[s][2], lat0, lon0)) for s in used}
     held_out = base["val"] + base["test"]
     exclude, report = revisit_exclusions(routes, base["train"], held_out, revisit_m)
-    drives = {}
-    for part in ("train", "val", "test"):
-        for s in base[part]:
-            drives[s] = {"role": part, "keep_every_m": None if s == FIRST_DRIVE else 2.5}
-    if FIRST_DRIVE in drives:
-        drives[FIRST_DRIVE]["note"] = ("prepared on 2026-10-18 as 'dev' (every frame kept, semantic window required, "
-                                       "before the window rule by role); its data-prep output is reused")
+    drives = {s: {"role": part, "keep_every_m": KEEP_EVERY_M} for part in ("train", "val", "test") for s in base[part]}
     return {
         "name": "kitti360_paper_v1_frames",
         "base": base["name"],

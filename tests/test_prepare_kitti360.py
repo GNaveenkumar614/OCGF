@@ -158,3 +158,26 @@ def test_choose_dev_frames_stays_in_one_window_and_run():
     picked = choose_dev_frames({"frame": frame, "usable": usable, "window_start": window}, 4)
     assert len(picked) == 4 and (np.diff(picked) == 1).all()
     assert usable[picked].all() and len(set(window[picked])) == 1
+
+
+def test_a_resumed_run_keeps_finished_stages_and_redoes_an_unfinished_one(tmp_path):
+    paths = make_fake_kitti360(tmp_path, n_frames=40, starter_images=False, windows=[(0, 25)])
+    cfg = config(tmp_path, paths, role="train", keep_every_m=2.5, dev_frames=0, n_overlays=0, resume=True)
+    logs = []
+    first = run_all(cfg, log=logs.append)
+    assert (cfg.out_dir / "scans_done.json").exists() and (cfg.out_dir / "images_done.json").exists()
+    shard = sorted(cfg.scans_dir.glob("shard_*"))[0]
+    stamp = shard.stat().st_mtime_ns
+    (cfg.out_dir / "images_done.json").unlink()                      # as if the run had stopped during the images
+    logs.clear()
+    again = run_all(cfg, log=logs.append)
+    assert any(m.startswith("scans: kept from the earlier run") for m in logs)
+    assert not any(m.startswith("images: kept") for m in logs)
+    assert shard.stat().st_mtime_ns == stamp                         # the scan shards were not rewritten
+    assert {k: v.tolist() for k, v in again["scan_stats"].items()} == {k: v.tolist() for k, v in first["scan_stats"].items()}
+    index = fi.read_csv(cfg.frame_index_csv)
+    assert ShardReader(cfg.images_dir).frames(".png") == index["frame"][index["kept"]].tolist()
+    plain = config(tmp_path, paths, role="train", keep_every_m=2.5, dev_frames=0, n_overlays=0)
+    logs.clear()
+    run_all(plain, log=logs.append)                                  # without resume every stage runs again
+    assert not any("kept from the earlier run" in m for m in logs)

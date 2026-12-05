@@ -54,6 +54,7 @@ from ocgf.training.data import StudentFrames, previous_frames
 from ocgf.training.experiment import load_config, resolve
 from ocgf.training.targets import build_targets, read_road_label, save_record
 from ocgf.training.train import load_trainable_state, seed_everything, train
+from ocgf.utils.atomic import remove_stale_tmp
 from ocgf.utils.provenance import write_manifest
 from ocgf.utils.staging import parallel_copy
 
@@ -108,6 +109,7 @@ def ensure_records(seq, frames, label_dir: Path | None, rec_dir: Path, res, obje
     took about 1 s each). label_dir None (a lane-only run without road labels): no road targets (all NaN), so no
     occupancy negatives either; the records' config says so, and such records never mix with road-labelled ones."""
     rec_dir.mkdir(parents=True, exist_ok=True)
+    remove_stale_tmp(rec_dir)                             # records are written atomically; a killed run leaves .tmp
     uses_boxes = res.inputs.box_occluders or res.targets.box_targets
     want = {"bev_inputs": res.inputs.to_dict(), "targets": res.targets.to_dict(),
             "objects": obj_src if uses_boxes else None}
@@ -165,6 +167,9 @@ def main(argv=None):
     p.add_argument("--batch-size", type=int)
     p.add_argument("--workers", type=int)
     p.add_argument("--time-budget-hours", type=float, help="stop cleanly before this many hours (resume later)")
+    p.add_argument("--checkpoint-minutes", type=float, help="also checkpoint inside epochs this often (0: epoch ends)")
+    p.add_argument("--records-only", action="store_true", help="build the BEV records of the frames, then stop "
+                   "(the paper pipeline builds each records folder once, before the runs that share it)")
     p.add_argument("--backbone", help="override the model backbone (e.g. stub)")
     p.add_argument("--max-frames", type=int, help="use at most this many train frames per drive (trials)")
     p.add_argument("--device")
@@ -177,7 +182,7 @@ def main(argv=None):
     if args.seed is not None:
         cfg["seed"] = args.seed
     for key, val in (("epochs", args.epochs), ("batch_size", args.batch_size), ("num_workers", args.workers),
-                     ("time_budget_hours", args.time_budget_hours)):
+                     ("time_budget_hours", args.time_budget_hours), ("checkpoint_minutes", args.checkpoint_minutes)):
         if val is not None:
             cfg["train"][key] = val
     if args.backbone:
@@ -206,8 +211,8 @@ def main(argv=None):
     if args.init_from and not (args.init_from / "ckpt" / "last.pt").exists():
         sys.exit(f"--init-from {args.init_from}: no ckpt/last.pt there")
     seed_everything(seed)               # the initial weights follow the seed too
-    model = Student(res.model)          # first: the backbone download fails in seconds, not after staging and records
-    if args.init_from and not own_ckpt:
+    model = None if args.records_only else Student(res.model)   # first: a failed backbone download stops in seconds
+    if args.init_from and not own_ckpt and not args.records_only:
         init = torch.load(args.init_from / "ckpt" / "last.pt", map_location="cpu", weights_only=False)
         load_trainable_state(model, init["model"], allow_missing=(LANE_PREFIX,))
         log(f"weights from {args.init_from} (epoch {init['epoch']} of {init['epochs']}); the lane path starts fresh")
@@ -276,6 +281,8 @@ def main(argv=None):
         rec_dir = args.records / seq.sequence
         ensure_records(seq, needed, label_dir, rec_dir, res, objects, obj_src, log,
                        args.stage_dir / "road_labels" / seq.sequence if args.stage_dir else None, args.threads)
+        if args.records_only:
+            continue
         lane_dir = None
         if res.model.lanes:
             lane_dir = lane_dirs[seq.sequence]                # found before staging and records: fails fast
@@ -300,6 +307,9 @@ def main(argv=None):
                 sets.append(StudentFrames(seq, parts[part], rec_dir, plane=plane, objects=model_objects,
                                           obj_cfg=res.objects, prev=prev, lanes=res.model.lanes, lane_dir=lane_dir))
     log(f"frames per drive: {frames_info}")
+    if args.records_only:
+        log(f"records built in {args.records}; no training (--records-only)")
+        return
     if not train_sets:
         sys.exit("no training frames: check --split, --road-labels (or the lane labels) and --sequence")
     train_set = torch.utils.data.ConcatDataset(train_sets)

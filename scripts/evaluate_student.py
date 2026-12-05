@@ -10,7 +10,7 @@ Frames: the frames of the split part that have ground truth (for kitti360_paper_
 excluded as revisits of a training route). The model sees only the image, the scan and the
 calibration: its BEV inputs are recomputed from the scan, as at inference. The ground truth is read only to score.
 Writes <out>/metrics.json (micro-averaged metrics, the checkpoint's epoch, the run's config), frames.jsonl (per-frame
-values, for dispersion and failure cases), qa/<frame>.png and, with --save-preds, preds/<frame>.npz (float16 p_road,
+values, for dispersion and failure cases), qa/<frame>.png and, with --save-preds, preds/<sequence>/<frame>.npz (float16 p_road,
 p_occ, p_unk).
 
 Objects: a run whose config uses object inputs or box occluders reads the drive's MTrans object file (--objects), the
@@ -35,6 +35,7 @@ from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.locate import describe_prepared, find_object_file, find_outputs, prepared_drive
 from ocgf.datasets.objects import FrameObjects, any_footprints, read_object_file
 from ocgf.datasets.splits import part_frames
+from ocgf.utils.atomic import save_npz, write_text
 from ocgf.evaluation.gate_log import GateLog
 from ocgf.evaluation.gt_builder import load_layers
 from ocgf.evaluation.perturb import parse_spec, perturb_objects, spec_name
@@ -183,10 +184,9 @@ def main(argv=None):
                     layers = load_layers(gt_dir / f"{f:010d}.npz")
                     fr = ev.add(p_i, layers)
                     rows.append({"fid": seq.fid(f), **{f"{r}/{k}": v for r, d in fr.items() for k, v in d.items()}})
-                    if args.save_preds:
-                        (out / "preds").mkdir(exist_ok=True)
-                        np.savez_compressed(out / "preds" / f"{f:010d}.npz",
-                                            **{k: v.astype(np.float16) for k, v in p_i.items()})
+                    if args.save_preds:                    # per drive: two test drives can share frame numbers
+                        save_npz(out / "preds" / seq.sequence / f"{f:010d}.npz",
+                                 **{k: v.astype(np.float16) for k, v in p_i.items()})
                     if f in qa:
                         draw_qa(out / "qa" / f"{f:010d}.png", seq.fid(f), seq.image(f), p_i, layers, grid,
                                 mcfg.threshold)
@@ -196,7 +196,7 @@ def main(argv=None):
                          f"drive in that part {frames_info}. A trial data-prep (e.g. 200 frames at the start of the "
                          f"drive) has frames in the train part only: use --part train for a pipeline check.")
 
-    (out / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    write_text(out / "frames.jsonl", "".join(json.dumps(r) + "\n" for r in rows))
     result = ev.result()
     write_manifest(out / "metrics.json", kind="student_eval", run=str(args.run), mode=model_cfg.mode,
                    objects=res.switches, object_source=res.object_source, post_hoc_boxes=args.post_hoc_boxes,

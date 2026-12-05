@@ -24,8 +24,7 @@
  "drives": {
   "2013_05_28_drive_0000_sync": {
    "role": "train",
-   "keep_every_m": null,
-   "note": "prepared on 2026-10-18 as 'dev' (every frame kept, semantic window required, before the window rule by role); its data-prep output is reused"
+   "keep_every_m": 2.5
   },
   "2013_05_28_drive_0002_sync": {
    "role": "train",

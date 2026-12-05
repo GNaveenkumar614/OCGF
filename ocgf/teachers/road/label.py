@@ -18,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from ...datasets.kitti360_labels import ROAD
+from ...utils.atomic import save_npz
 from .camera_label import camera_label
 from .config import RoadConfig
 from .lidar_label import image_label, nanmean, point_scores
@@ -72,7 +73,7 @@ def save_result(path, result: dict, save_parts: bool = False) -> None:
     if save_parts:
         out["lidar_label"] = result["lidar_label"].astype(np.float16)
         out["camera_label"] = result["camera_label"].astype(np.float16)
-    np.savez_compressed(path, **out)
+    save_npz(path, **out)                             # atomic: a resumed run trusts finished files
 
 
 def load_result(path) -> dict:

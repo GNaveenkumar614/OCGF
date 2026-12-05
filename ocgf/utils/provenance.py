@@ -42,9 +42,8 @@ def write_manifest(path, **sections) -> dict:
     """Write manifest.json: creation time, code version, environment and any extra sections given."""
     manifest = {"created_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
                 "code": git_commit(), "environment": environment(), **sections}
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2, default=_jsonable))
+    from .atomic import write_text
+    write_text(path, json.dumps(manifest, indent=2, default=_jsonable))   # atomic: a manifest marks finished work
     return manifest
 
 

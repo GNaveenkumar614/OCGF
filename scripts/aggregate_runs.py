@@ -25,7 +25,7 @@ from ocgf.datasets.locate import find_evaluations
 from ocgf.evaluation.aggregate import contrast, headline, load_frames, summarize
 from ocgf.evaluation.perturb import perturbation_set, spec_name
 
-COLUMNS = ("ffr_pred", "near_ffr_pred", "free_iou", "free_recall", "near_free_iou", "ffr_at_r0.7", "aurc_free", "ece",
+COLUMNS = ("ffr_pred", "near_ffr_pred", "free_iou", "free_precision", "free_recall", "near_free_iou", "ffr_at_r0.7", "aurc_free", "ece",
            "boundary_f", "single_sensor_ffr_pred", "far_free_recall", "w_C")
 CONTRASTS = (("all", "ffr_pred"), ("all", "free_iou"), ("near_object_2m", "ffr_pred"), ("near_object_2m", "free_iou"))
 

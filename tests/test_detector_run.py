@@ -69,3 +69,30 @@ def test_drive_0000_style_index_is_thinned_to_2p5_m():
     seq = type("S", (), {"index": index})()
     frames = kitti360_frames(seq, every_m=2.5)
     assert (np.diff(index["odometer_m"][frames]) >= 2.5).all() and len(frames) == 14
+
+
+def test_a_stopped_source_resumes_without_duplicates_or_gaps(inputs, tmp_path):
+    items = kitti_object_items(find_kitti_object(inputs)["image_2"])
+    whole = run_source(StandInDetector(), items, load_png, tmp_path / "whole", "kitti", "training", batch_size=1,
+                       log=lambda m: None)
+
+    class StopsAtThird(StandInDetector):
+        calls = 0
+
+        def __call__(self, images):
+            StopsAtThird.calls += 1
+            if StopsAtThird.calls == 3:
+                raise KeyboardInterrupt("stopped")
+            return super().__call__(images)
+
+    out = tmp_path / "stopped"
+    with pytest.raises(KeyboardInterrupt):
+        run_source(StopsAtThird(), items, load_png, out, "kitti", "training", batch_size=1, log=lambda m: None,
+                   resume=True, checkpoint_every=1)
+    assert (out / "kitti" / "training.progress.npz").exists()
+    again = run_source(StandInDetector(), items, load_png, out, "kitti", "training", batch_size=1, log=lambda m: None,
+                       resume=True, checkpoint_every=1)
+    assert again["detections"] == whole["detections"] and not (out / "kitti" / "training.progress.npz").exists()
+    for name in ("training.txt", "training_raw.txt"):
+        assert sorted((out / "kitti" / name).read_text().splitlines()) == \
+            sorted((tmp_path / "whole" / "kitti" / name).read_text().splitlines())
