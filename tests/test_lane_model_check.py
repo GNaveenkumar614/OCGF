@@ -28,9 +28,10 @@ def test_far_bands_lie_higher_in_the_image():
     assert rows[0][1] - rows[0][0] > rows[-1][1] - rows[-1][0]    # and cover fewer rows
 
 
-def test_padding_gives_culane_aspect():
-    assert lmc.pad_for_culane(375, 1242) == round(1242 * 590 / 1640) - 375
-    assert lmc.pad_for_culane(800, 1000) == 0
+def test_padding_gives_the_training_aspect():
+    assert lmc.pad_to_aspect(375, 1242, 590 / 1640) == round(1242 * 590 / 1640) - 375          # CULane
+    assert lmc.pad_to_aspect(375, 1242, 1440 / 2560) == round(1242 * 1440 / 2560) - 375        # CurveLanes
+    assert lmc.pad_to_aspect(800, 1000, 590 / 1640) == 0
 
 
 def test_teacher_coverage_counts_paint_no_paint_and_ignored_by_band():
@@ -112,3 +113,118 @@ def test_fusion_preview_sorts_cells_into_agree_gain_conflict_and_lidar_only():
     assert (out[line & (xs >= 16) & (xs < 30)] == 1).all()         # camera only: LiDAR ignored there
     assert (out[side] == 3).all()                                  # LiDAR only
     assert stats["10-20m"]["conflict"] > 0 and stats["20-30m"]["camera_only"] == 1.0
+
+
+def _empty_pred(torch, grid_row, cls_row, grid_col, cls_col, lanes):
+    pred = {"loc_row": torch.full((1, grid_row, cls_row, lanes), -10.0),
+            "exist_row": torch.zeros((1, 2, cls_row, lanes)),
+            "loc_col": torch.full((1, grid_col, cls_col, lanes), -10.0),
+            "exist_col": torch.zeros((1, 2, cls_col, lanes))}
+    pred["exist_row"][0, 0] = 1.0                                  # every lane absent ...
+    pred["exist_col"][0, 0] = 1.0
+    return pred
+
+
+def test_curvelanes_decoding_joins_row_and_column_points_by_a_curve_fit():
+    torch = pytest.importorskip("torch")
+    grid_row, cls_row, grid_col, cls_col = 100, 12, 50, 8
+    pred = _empty_pred(torch, grid_row, cls_row, grid_col, cls_col, 10)
+    pred["loc_row"][0, 40, :, 3] = 10.0                            # lane 3: x at grid cell 40 on every row anchor
+    pred["exist_row"][0, 1, :, 3] = 2.0
+    pred["loc_col"][0, 20, :, 5] = 10.0                            # lane 5: y at grid cell 20 on every column anchor
+    pred["exist_col"][0, 1, :, 5] = 2.0
+    row_anchor, col_anchor = np.linspace(0.4, 1, cls_row), np.linspace(0, 1, cls_col)
+    lanes = lmc.pred2coords_curvelanes(pred, row_anchor, col_anchor, width=990, height=500)
+    assert len(lanes) == 2
+    xs, ys = np.array(lanes[0]).T                                  # a vertical line: x(y), 41 points
+    assert len(xs) == 41 and np.allclose(xs, 40.5 / 99 * 990, atol=0.5)
+    assert ys.min() == pytest.approx(0.4 * 500) and ys.max() == pytest.approx(500)
+    xs, ys = np.array(lanes[1]).T                                  # a horizontal line: y(x), 36 points
+    assert len(xs) == 36 and np.allclose(ys, 20.5 / 49 * 500, atol=0.5)
+
+
+def test_fit_lane_follows_a_curve():
+    x = np.linspace(100, 600, 30)
+    y = 0.001 * (x - 350) ** 2 + 200
+    px, py = np.array(lmc.fit_lane(list(zip(x, y)))).T
+    assert len(px) == 36 and np.allclose(py, 0.001 * (px - 350) ** 2 + 200, atol=1e-6)
+
+
+def test_lines_are_drawn_at_their_physical_width():
+    cam = camera()
+    d = lmc.row_distance(cam, cam.height)
+    fx = float(cam.K[0, 0])
+    rows = np.flatnonzero(np.isfinite(d))
+    m = lmc.lines_score([[(700.0, float(rows[0])), (700.0, float(rows[-1]))]], (cam.height, cam.width), d, fx)
+    for r in (rows[5], rows[-5]):                                  # far and near
+        assert abs(m[r].sum() - max(fx * lmc.LINE_WIDTH_M / d[r], lmc.MIN_LINE_PX)) <= 1.5
+    assert m[:rows[0]].sum() == 0 and m[:, :650].sum() == 0
+
+
+def test_row_centres_thin_each_run_to_its_middle():
+    m = np.zeros((3, 10), bool)
+    m[0, 2:5], m[0, 7], m[2, 0:4] = True, True, True
+    c = lmc.row_centres(m)
+    assert np.flatnonzero(c[0]).tolist() == [3, 7] and not c[1].any() and np.flatnonzero(c[2]).tolist() == [1]
+
+
+def test_alignment_measures_a_sideways_offset():
+    xs, ys = LANE_GRID.center_grid()
+    paint = np.zeros(LANE_GRID.shape, np.float32)
+    paint[(np.abs(ys - 1.0625) < 0.07) & (xs >= 8) & (xs < 30)] = 1.0      # the LiDAR line, one cell wide
+    cam = (np.abs(ys - 1.3125) < 0.07) & (xs >= 8) & (xs < 30)             # the camera's, 0.25 m to the left
+    seen = np.ones(LANE_GRID.shape, bool)
+    s = lmc.alignment_stats(*lmc.alignment(cam, seen, paint)["10-20m"])
+    assert s["lidar_line_cells"] == 80 and s["missed"] == 0.0 and s["within_25cm"] == 1.0
+    assert s["median_offset_m"] == pytest.approx(0.25) and s["best_shift_m"] == pytest.approx(0.25)
+    assert s["lined_up_at_0"] == 0.0 and s["lined_up_at_best"] == 1.0
+    same = lmc.alignment_stats(*lmc.alignment(np.roll(cam, -2, axis=1), seen, paint)["10-20m"])
+    assert same["best_shift_m"] == 0.0 and same["lined_up_at_0"] == 1.0        # aligned: no shift, even with ties
+    none = lmc.alignment_stats(*lmc.alignment(np.zeros_like(cam), seen, paint)["10-20m"])
+    assert none["missed"] == 1.0 and none["median_offset_m"] is None
+    assert lmc.alignment_stats(np.zeros(0), np.zeros(0)) is None
+
+
+def test_ground_lookup_agrees_with_the_forward_projection():
+    cam = camera()
+    xs, ys = LANE_GRID.center_grid()
+    z_lane = lmc.GROUND_Z + 0.01 * xs                              # a 1 % grade
+    top = 260
+    ix, iy, ok = lmc.ground_lookup(cam, top, z_lane)
+    assert ok.sum() > 1000
+    v, u = np.mgrid[top:cam.height, 0:cam.width]
+    cx, cy, cz = xs[ix[ok], iy[ok]], ys[ix[ok], iy[ok]], z_lane[ix[ok], iy[ok]]
+    half = LANE_GRID.res / 2
+    corners = [lmc.project(np.column_stack([cx + sx * half, cy + sy * half, cz]), cam)[0]
+               for sx in (-1, 1) for sy in (-1, 1)]
+    lo, hi = np.min(corners, axis=0), np.max(corners, axis=0)      # the found cell's box in the image
+    inside = ((u[ok] >= lo[:, 0] - 1) & (u[ok] <= hi[:, 0] + 1) & (v[ok] >= lo[:, 1] - 1) & (v[ok] <= hi[:, 1] + 1))
+    assert inside.all()
+
+
+def test_road_returns_are_normalised_per_ring():
+    from ocgf.geometry.bev_grid import BEVGrid
+    grid = BEVGrid()
+    z_g = np.full(grid.shape, lmc.GROUND_Z, np.float32)
+    rng = np.random.default_rng(0)
+    xy = np.column_stack([rng.uniform(5, 40, 61), rng.uniform(-5, 5, 61)])
+    road = np.column_stack([xy, np.full(61, lmc.GROUND_Z), np.r_[np.full(30, 0.2), np.full(30, 0.4), 0.8],
+                            np.r_[np.zeros(30), np.ones(31)]])
+    above = road[:5].copy()
+    above[:, 2] += 1.0                                             # not road
+    near = road[:2].copy()
+    near[:, 0] = 2.0                                               # closer than 3 m
+    xyz, ratio = lmc.road_returns(np.vstack([road, above, near]), z_g, grid)
+    assert len(xyz) == 61
+    assert np.allclose(ratio[:60], 1.0) and ratio[60] == pytest.approx(2.0)
+
+
+def test_tiles_cover_the_width_and_the_referee_starts_at_60_m():
+    assert lmc.tile_starts(1242, 640) == [0, 301, 602]
+    assert lmc.tile_starts(600, 640) == [0]
+    starts = lmc.tile_starts(2000, 640)
+    assert starts[0] == 0 and starts[-1] == 2000 - 640 and max(np.diff(starts)) <= 320
+    cam = camera()
+    d = lmc.row_distance(cam, cam.height)
+    top = lmc.referee_top(d)
+    assert d[top] <= lmc.REFEREE_RANGE_M and not d[top - 1] <= lmc.REFEREE_RANGE_M
