@@ -16,6 +16,18 @@ Per frame <out>/frames/<frame>.png shows the three side by side. summary.json gi
 flat road at the nominal LiDAR height), the share of image rows where each model finds paint, and the teacher's
 labelled share (paint, no paint, ignored) of the lane grid: the label-coverage check behind approach B.
 Either model can be switched off (--no-mask2former, no --ufld-repo).
+
+Precision view (2026-12-09), from the saved masks (--from-masks reuses <out>/masks and <out>/lanes: no GPU needed):
+  lines_equivalent  per band, the paint pixels of a row divided by the pixel width of one 15 cm line at that row's
+                    distance (flat road): about the number of lines the row's paint amounts to. A marked road gives
+                    about 3-4; far more means wide bands (a hatched area filled in) or false paint. The bilinear upscale
+                    and threshold widen lines a little, so values somewhat above the line count are normal
+  fusion_preview    every lane-grid cell the camera sees (its road point from the current scan's ground surface): the
+                    mask score at that pixel against the LiDAR teacher's label, with one cell (0.125 m) of tolerance:
+                    agree (both paint), camera_only (camera paint, LiDAR ignored: the gain), conflict (camera paint, LiDAR
+                    clear asphalt: the fusion rule makes it ignored), lidar_only (LiDAR paint the camera misses). Near the
+                    car the LiDAR is reliable, so the conflict share there is the precision proxy; the LiDAR teacher can be
+                    wrong too (pose blur), so a conflict is not automatically a camera error
 """
 import argparse
 import json
@@ -25,7 +37,9 @@ from pathlib import Path
 
 import numpy as np
 
-from ocgf.datasets.lane_inputs import LANE_GRID, read_lane_targets
+from scipy.ndimage import binary_dilation
+
+from ocgf.datasets.lane_inputs import LANE_GRID, read_lane_targets, refine
 from ocgf.geometry.projection import project
 
 M2F_NAME = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
@@ -34,6 +48,9 @@ BANDS = ((5.0, 10.0), (10.0, 20.0), (20.0, 30.0), (30.0, 50.0))
 GROUND_Z = -1.73                         # nominal ground in the LiDAR frame (the student's calibrated plane)
 CULANE_ASPECT = 590 / 1640               # height / width of CULane images
 LANE_COLORS = ((1.0, 0.85, 0.0), (0.0, 0.8, 1.0), (1.0, 0.3, 0.8), (0.4, 1.0, 0.3))
+LINE_WIDTH_M = 0.15                      # a typical lane line
+OUTCOMES = ("agree", "camera_only", "conflict", "lidar_only")
+OUTCOME_COLORS = ((0.2, 0.75, 0.3), (1.0, 0.85, 0.0), (0.9, 0.2, 0.2), (0.2, 0.5, 1.0))
 
 
 # ---------------------------------------------------------------- geometry helpers (numpy; unit-tested)
@@ -95,6 +112,60 @@ def lanes_mask(lanes, shape) -> np.ndarray:
             if 0 <= y < shape[0] and 0 <= x < shape[1]:
                 m[int(y), int(x)] = True
     return m
+
+
+def row_distance(camera, height: int, z: float = GROUND_Z, max_m: float = 80.0) -> np.ndarray:
+    """Distance ahead (m) of the flat road seen in each image row; NaN above the farthest or below the nearest."""
+    d = np.linspace(2.0, max_m, 800)
+    uv, depth, _ = project(np.column_stack([d, np.zeros_like(d), np.full_like(d, z)]), camera)
+    ok = depth > 0
+    order = np.argsort(uv[ok, 1])
+    return np.interp(np.arange(height) + 0.5, uv[ok, 1][order], d[ok][order], left=np.nan, right=np.nan)
+
+
+def lines_equivalent(mask: np.ndarray, dist: np.ndarray, fx: float, rows, width_m: float = LINE_WIDTH_M) -> dict:
+    """Per band: mean over rows of the row's paint pixels / the pixel width of one line at the row's distance."""
+    px, out = mask.sum(axis=1), {}
+    for (lo, hi), (top, bottom) in zip(BANDS, rows):
+        r = np.arange(top, bottom)
+        r = r[np.isfinite(dist[r])] if len(r) else r
+        out[f"{lo:g}-{hi:g}m"] = (round(float(np.mean(px[r] / np.maximum(fx * width_m / dist[r], 1.0))), 2)
+                                  if len(r) else None)
+    return out
+
+
+def fusion_preview(score: np.ndarray, paint: np.ndarray, z_lane: np.ndarray, camera, threshold: float,
+                   tol_cells: int = 1) -> tuple[np.ndarray, dict]:
+    """Lane-grid outcome map (-1 nothing, else the OUTCOMES index) and, per band, the shares of camera-paint cells
+    that agree / are camera-only / conflict, and the share of LiDAR paint the camera misses (camera-visible cells)."""
+    xs, ys = LANE_GRID.center_grid()
+    uv, _, valid = project(np.column_stack([xs.ravel(), ys.ravel(), z_lane.ravel()]), camera)
+    h, w = score.shape
+    valid = valid & np.isfinite(uv).all(axis=1)
+    u = np.clip(np.round(uv[valid, 0]).astype(int), 0, w - 1)
+    v = np.clip(np.round(uv[valid, 1]).astype(int), 0, h - 1)
+    cam = np.zeros(xs.size, bool)
+    cam[valid] = score[v, u] >= threshold
+    cam, seen = cam.reshape(xs.shape), valid.reshape(xs.shape)
+    finite = np.isfinite(paint)
+    lid_paint = finite & (np.nan_to_num(paint) >= 0.5)
+    lid_none = finite & ~lid_paint
+    near_paint = binary_dilation(lid_paint, iterations=tol_cells) if tol_cells else lid_paint
+    near_cam = binary_dilation(cam, iterations=tol_cells) if tol_cells else cam
+    out = np.full(xs.shape, -1, np.int8)
+    out[cam & near_paint] = 0
+    out[cam & ~near_paint & ~finite] = 1
+    out[cam & ~near_paint & lid_none] = 2
+    out[seen & lid_paint & ~near_cam] = 3
+    stats = {}
+    for lo, hi in BANDS:
+        band = (xs >= lo) & (xs < hi)
+        n_cam, n_lid = int((cam & band).sum()), int((lid_paint & seen & band).sum())
+        stats[f"{lo:g}-{hi:g}m"] = {
+            "camera_paint_cells": n_cam,
+            **{k: (round(float((out[band] == i).sum()) / n_cam, 4) if n_cam else None) for i, k in enumerate(OUTCOMES[:3])},
+            "lidar_only": round(float(((out == 3) & band).sum()) / n_lid, 4) if n_lid else None}
+    return out, stats
 
 
 # ---------------------------------------------------------------- Mask2Former (Mapillary Vistas)
@@ -202,12 +273,23 @@ class LaneDetector:
 
 # ---------------------------------------------------------------- figure
 
-def draw(path, title, image, score, lanes, paint, threshold):
+def bev_panel(ax, rgb, title):
+    ext = [LANE_GRID.y_max, LANE_GRID.y_min, LANE_GRID.x_min, LANE_GRID.x_max]
+    ax.imshow(LANE_GRID.to_display(np.moveaxis(rgb, -1, 0)).transpose(1, 2, 0), extent=ext, aspect="auto",
+              interpolation="nearest")
+    ax.set_title(title, fontsize=8)
+    ax.set_xlabel("y (m)", fontsize=7)
+    ax.set_ylabel("x (m)", fontsize=7)
+    ax.tick_params(labelsize=6)
+
+
+def draw(path, title, image, score, lanes, paint, threshold, preview=None):
     from matplotlib.figure import Figure
-    fig = Figure(figsize=(16, 4.6))
-    a1 = fig.add_axes([0.005, 0.05, 0.395, 0.85])
-    a2 = fig.add_axes([0.405, 0.05, 0.395, 0.85])
-    a3 = fig.add_axes([0.82, 0.05, 0.17, 0.85])
+    fig = Figure(figsize=(19, 4.6))
+    a1 = fig.add_axes([0.005, 0.05, 0.33, 0.85])
+    a2 = fig.add_axes([0.34, 0.05, 0.33, 0.85])
+    a3 = fig.add_axes([0.69, 0.05, 0.14, 0.85])
+    a4 = fig.add_axes([0.855, 0.05, 0.14, 0.85])
     for ax in (a1, a2):
         ax.imshow(image)
         ax.axis("off")
@@ -231,16 +313,17 @@ def draw(path, title, image, score, lanes, paint, threshold):
         finite = np.isfinite(paint)
         img[finite] = 0.15                                                     # no paint: dark
         img[finite & (np.nan_to_num(paint) >= 0.5)] = (1.0, 0.85, 0.0)         # paint: yellow
-        ext = [LANE_GRID.y_max, LANE_GRID.y_min, LANE_GRID.x_min, LANE_GRID.x_max]
-        a3.imshow(LANE_GRID.to_display(np.moveaxis(img, -1, 0)).transpose(1, 2, 0), extent=ext, aspect="auto",
-                  interpolation="nearest")
-        a3.set_title("LiDAR teacher v1 paint (BEV)\nyellow paint, dark none, grey ignored", fontsize=8)
-        a3.set_xlabel("y (m)", fontsize=7)
-        a3.set_ylabel("x (m)", fontsize=7)
-        a3.tick_params(labelsize=6)
+        bev_panel(a3, img, "LiDAR teacher v1 paint (BEV)\nyellow paint, dark none, grey ignored")
     else:
         a3.axis("off")
         a3.set_title("no teacher labels attached", fontsize=8)
+    if preview is not None:
+        img = np.full(preview.shape + (3,), 0.12)
+        for i, c in enumerate(OUTCOME_COLORS):
+            img[preview == i] = c
+        bev_panel(a4, img, "fusion preview: green agree, yellow camera only,\nred conflict, blue LiDAR only")
+    else:
+        a4.axis("off")
     fig.suptitle(title, fontsize=10)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=80)
@@ -259,6 +342,7 @@ def main(argv=None):
     p.add_argument("--ufld-weights", type=Path)
     p.add_argument("--ufld-config", default="culane_res34")
     p.add_argument("--device", default=None)
+    p.add_argument("--from-masks", action="store_true", help="reuse <out>/masks and <out>/lanes (no models run)")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
 
@@ -272,36 +356,60 @@ def main(argv=None):
     if drive is None:
         raise SystemExit(f"no KITTI raw drive {args.sequence} under {args.kitti_raw}")
     seq = KittiRawSequence(drive)
-    frames = pick_frames(seq.usable_frames(), args.frames)
+    if args.from_masks:
+        frames = sorted(int(m.stem) for m in (args.out / "masks").glob("*.npz"))
+        if not frames:
+            raise SystemExit(f"--from-masks: no masks in {args.out / 'masks'}; run the check once without it")
+    else:
+        frames = pick_frames(seq.usable_frames(), args.frames)
     lane_dir = None
     if args.lane_labels:
         found = find_outputs(args.lane_labels, seq.sequence, "teacher", "lane")
         lane_dir = found[0] if found else None
         print(f"lane teacher labels: {lane_dir or 'not found (the BEV panel stays empty)'}")
-    m2f = None if args.no_mask2former else MarkingSegmenter(device, args.m2f_scale)
+    m2f = None if (args.no_mask2former or args.from_masks) else MarkingSegmenter(device, args.m2f_scale)
     ufld = (LaneDetector(args.ufld_repo, args.ufld_weights, args.ufld_config, device)
-            if args.ufld_repo and args.ufld_weights else None)
+            if args.ufld_repo and args.ufld_weights and not args.from_masks else None)
     rows = band_rows(seq.camera, seq.camera.height)
+    dist = row_distance(seq.camera, seq.camera.height)
+    from ocgf.datasets.bev_inputs import BEVInputConfig
+    from ocgf.geometry.bev_grid import BEVGrid
+    from ocgf.geometry.ground import ground_surface
+    ground_cfg = BEVInputConfig().ground
     print(f"{seq.sequence}: {len(frames)} frames; device {device}; image rows per band {dict(zip(BANDS, rows))}")
 
     per_frame = []
     for k, f in enumerate(frames, start=1):
         image = seq.image(f)
-        score = m2f(image) if m2f else None
-        lanes = ufld(image) if ufld else None
+        if args.from_masks:
+            with np.load(args.out / "masks" / f"{f:010d}.npz") as z:
+                score = z["score"].astype(np.float32) / 255
+            lane_file = args.out / "lanes" / f"{f:010d}.json"
+            lanes = json.loads(lane_file.read_text()) if lane_file.exists() else None
+        else:
+            score = m2f(image) if m2f else None
+            lanes = ufld(image) if ufld else None
         paint = read_lane_targets(lane_dir / f"{f:010d}.npz")["lane_t"] if lane_dir else None
         row = {"frame": f}
+        preview = None
         if score is not None:
-            save_npz(args.out / "masks" / f"{f:010d}.npz", score=(score * 255).round().astype(np.uint8))
+            if not args.from_masks:
+                save_npz(args.out / "masks" / f"{f:010d}.npz", score=(score * 255).round().astype(np.uint8))
             row["mask2former_rows"] = row_coverage(score >= args.threshold, rows)
+            row["lines_equivalent"] = lines_equivalent(score >= args.threshold, dist, float(seq.camera.K[0, 0]), rows)
+            if paint is not None:
+                z_g, _ = ground_surface(seq.points(f), BEVGrid(), ground_cfg)
+                preview, row["fusion_preview"] = fusion_preview(score, paint, refine(z_g), seq.camera, args.threshold)
         if lanes is not None:
-            write_json(args.out / "lanes" / f"{f:010d}.json", [[list(map(float, pt)) for pt in ln] for ln in lanes])
+            if not args.from_masks:
+                write_json(args.out / "lanes" / f"{f:010d}.json", [[list(map(float, pt)) for pt in ln] for ln in lanes])
             row["ufld_lanes"] = len(lanes)
             row["ufld_rows"] = row_coverage(lanes_mask(lanes, image.shape[:2]), rows)
         if paint is not None:
             row["teacher"] = teacher_coverage(paint)
         per_frame.append(row)
-        draw(args.out / "frames" / f"{f:010d}.png", f"{seq.fid(f)}", image, score, lanes, paint, args.threshold)
+        draw(args.out / "frames" / f"{f:010d}.png", f"{seq.fid(f)}", image, score, lanes, paint, args.threshold,
+             preview)
         if k % 10 == 0 or k == len(frames):
             print(f"  {k}/{len(frames)} frames", flush=True)
 
@@ -314,7 +422,22 @@ def main(argv=None):
                     vals.setdefault(band, []).append(v)
         return {band: round(float(np.mean(v)), 4) for band, v in vals.items()}
 
+    def preview_mean():
+        out = {}
+        for band in (f"{lo:g}-{hi:g}m" for lo, hi in BANDS):
+            rows_b = [r["fusion_preview"][band] for r in per_frame if r.get("fusion_preview")]
+            if not rows_b:
+                continue
+            n = sum(r["camera_paint_cells"] for r in rows_b)
+            out[band] = {"camera_paint_cells": n}
+            for k in OUTCOMES[:3]:                                         # weighted by camera-paint cells
+                out[band][k] = round(sum((r[k] or 0) * r["camera_paint_cells"] for r in rows_b) / n, 4) if n else None
+            lo_ = [r["lidar_only"] for r in rows_b if r["lidar_only"] is not None]
+            out[band]["lidar_only"] = round(float(np.mean(lo_)), 4) if lo_ else None
+        return out
+
     summary = {"sequence": seq.sequence, "frames": frames, "device": device, "threshold": args.threshold,
+               "precision": {"lines_equivalent": mean_of("lines_equivalent"), "fusion_preview": preview_mean()},
                "mask2former": None if m2f is None else {"model": M2F_NAME, "classes": M2F_CLASSES,
                                                          "scale": args.m2f_scale, "rows_with_paint": mean_of("mask2former_rows")},
                "ufld": None if ufld is None else {"config": args.ufld_config, "weights": str(args.ufld_weights),
@@ -324,7 +447,7 @@ def main(argv=None):
                "note": "a zero-shot check; bands are flat-road rows at the nominal LiDAR height; nothing is ground truth",
                "per_frame": per_frame}
     write_json(args.out / "summary.json", summary)
-    print(json.dumps({k: summary[k] for k in ("mask2former", "ufld", "teacher")}, indent=1))
+    print(json.dumps({k: summary[k] for k in ("mask2former", "ufld", "teacher", "precision")}, indent=1))
 
 
 if __name__ == "__main__":

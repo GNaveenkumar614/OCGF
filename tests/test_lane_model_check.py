@@ -67,3 +67,48 @@ def test_ufld_decoding_puts_points_where_the_anchors_say():
     xs = [p[0] for p in lanes_out[0]]
     assert all(abs(x - 40.5 / 99 * 990) < 1.0 for x in xs)
     assert [p[1] for p in lanes_out[0]] == pytest.approx(list(row_anchor * 500))
+
+
+def test_row_distance_grows_towards_the_horizon():
+    cam = camera()
+    d = lmc.row_distance(cam, cam.height)
+    rows = np.flatnonzero(np.isfinite(d))
+    assert len(rows) > 10 and np.all(np.diff(d[rows]) < 0)       # lower rows are nearer
+    assert np.isnan(d[0])                                          # sky: no road distance
+
+
+def test_one_line_of_the_expected_width_counts_as_one_line():
+    cam = camera()
+    d = lmc.row_distance(cam, cam.height)
+    rows = lmc.band_rows(cam, cam.height)
+    fx = float(cam.K[0, 0])
+    mask = np.zeros((cam.height, cam.width), bool)
+    for r in np.flatnonzero(np.isfinite(d)):
+        width = max(int(round(fx * lmc.LINE_WIDTH_M / d[r])), 1)
+        mask[r, 100:100 + width] = True
+    eq = lmc.lines_equivalent(mask, d, fx, rows)
+    assert all(v == pytest.approx(1.0, abs=0.35) for v in eq.values() if v is not None)
+    mask[:, 300:900] = True                                        # a wide band reads as many lines
+    assert lmc.lines_equivalent(mask, d, fx, rows)["10-20m"] > 5
+
+
+def test_fusion_preview_sorts_cells_into_agree_gain_conflict_and_lidar_only():
+    cam = camera()
+    xs, ys = LANE_GRID.center_grid()
+    z = np.full(LANE_GRID.shape, lmc.GROUND_Z)
+    line = (np.abs(ys - 0.0625) < 0.07) & (xs >= 8) & (xs < 30)    # one cell-wide line straight ahead
+    score = np.zeros((cam.height, cam.width), np.float32)
+    uv, _, ok = lmc.project(np.column_stack([xs[line], ys[line], z[line]]), cam)
+    score[np.round(uv[ok, 1]).astype(int), np.round(uv[ok, 0]).astype(int)] = 1.0
+    paint = np.full(LANE_GRID.shape, np.nan, np.float32)
+    paint[(xs >= 8) & (xs < 12)] = 0.0
+    paint[line & (xs < 12)] = 1.0                                  # 8-12 m: LiDAR sees the same line
+    paint[(xs >= 12) & (xs < 16)] = 0.0                            # 12-16 m: LiDAR says clear asphalt
+    side = (np.abs(ys - 3.0) < 0.07) & (xs >= 8) & (xs < 12)
+    paint[side] = 1.0                                              # a line only the LiDAR has
+    out, stats = lmc.fusion_preview(score, paint, z, cam, 0.5, tol_cells=1)
+    assert (out[line & (xs < 12)] == 0).all()                      # agree
+    assert (out[line & (xs >= 12.2) & (xs < 16)] == 2).all()       # conflict (12.06 m is within the 1-cell tolerance)
+    assert (out[line & (xs >= 16) & (xs < 30)] == 1).all()         # camera only: LiDAR ignored there
+    assert (out[side] == 3).all()                                  # LiDAR only
+    assert stats["10-20m"]["conflict"] > 0 and stats["20-30m"]["camera_only"] == 1.0
