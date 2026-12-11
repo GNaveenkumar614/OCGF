@@ -140,8 +140,10 @@ def test_oxts_poses_follow_the_devkit_conversion():
     assert np.allclose(T[2][:3, :3] @ [1, 0, 0], [0, 1, 0], atol=1e-12)    # yaw 90 deg: forward points north (+y)
 
 
-def write_imu_calib(folder, T=(0.0, 0.0, 0.0)):
-    (folder / "calib_imu_to_velo.txt").write_text("calib_time: 25-May-2012 16:47:16\n" + _line("R", np.eye(3).ravel())
+def write_imu_calib(folder, T=(0.0, 0.0, 0.0), yaw_deg=0.0):
+    a = np.radians(yaw_deg)                                               # a calibration turned by yaw_deg (a test error)
+    R = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+    (folder / "calib_imu_to_velo.txt").write_text("calib_time: 25-May-2012 16:47:16\n" + _line("R", R.ravel())
                                                  + _line("T", T))
 
 
@@ -159,14 +161,35 @@ def test_poses_are_the_imu_poses_through_the_imu_to_velodyne_calibration(tmp_pat
         seq.T_world_lidar(7)
 
 
-def lane_drive(root, n=110):
+def test_the_heading_correction_turns_the_travelled_displacement(tmp_path):
+    drive = make_drive(tmp_path, frames=(0, 1), scans=(0, 1))
+    write_imu_calib(drive.parent, T=(-0.8, 0.3, -0.8))
+    (drive / "oxts" / "data").mkdir(parents=True)
+    for f, lon in ((0, LON0), (1, LON0 + 5 * METRE_LON)):
+        (drive / "oxts" / "data" / f"{f:010d}.txt").write_text(" ".join(map(str, oxts_row(lon=lon))))
+    seq = KittiRawSequence(drive, track_yaw_deg=1.0)
+    rel = np.linalg.inv(seq.T_world_lidar(0)) @ seq.T_world_lidar(1)
+    a = np.radians(1.0)
+    assert np.allclose(rel[:3, 3], [5 * np.cos(a), 5 * np.sin(a), 0.0], atol=1e-6)    # turned 1 deg to the left
+    assert np.allclose(rel[:3, :3], np.eye(3), atol=1e-12)                             # the scan's own heading kept
+    seq.track_yaw_deg = 0.0
+    rel = np.linalg.inv(seq.T_world_lidar(0)) @ seq.T_world_lidar(1)
+    assert np.allclose(rel[:3, 3], [5.0, 0.0, 0.0], atol=1e-6)
+    staged = KittiRawSequence(drive, track_yaw_deg=-0.4).staged([0, 1], tmp_path / "stage", threads=2,
+                                                                log=lambda *a: None, images=False)
+    assert staged.track_yaw_deg == -0.4 and not (staged.drive / "image_02").exists()
+    assert staged.scan_frames() == [0, 1]
+
+
+def lane_drive(root, n=110, imu_yaw_deg=0.0):
     """The synthetic road of test_lane_teacher (two lane lines, 1 m per frame east) as a KITTI raw drive under root:
-    OXTS poses, scans, black images and the calibration."""
+    OXTS poses, scans, black images and the calibration (imu_yaw_deg: the IMU calibration turned by that much, an
+    error the scans do not have)."""
     from test_lane_teacher import FakeDrive
     fake = FakeDrive(n=n)
     fake.gain[:] = 1.0                       # rings recovered from this synthetic point order do not match its rings
     drive = make_drive(root, frames=(), scans=())
-    write_imu_calib(drive.parent)
+    write_imu_calib(drive.parent, yaw_deg=imu_yaw_deg)
     for sub in ("oxts", "velodyne_points", "image_02"):
         (drive / sub / "data").mkdir(parents=True, exist_ok=True)
     black = Image.fromarray(np.zeros((H, W, 3), np.uint8))
@@ -202,6 +225,41 @@ def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
     import json
     m = json.loads((out / DRIVE / "manifest.json").read_text())
     assert m["dataset"] == "kitti_raw" and m["poses"] == "oxts" and m["frames"] == 1
+
+
+def test_the_heading_estimate_finds_a_turned_imu_calibration(tmp_path):
+    """A drive whose IMU calibration is turned 0.6 deg (the scans are not): the accumulated paint turns and smears;
+    estimate_track_yaw.py, LiDAR only, finds the correction (-0.6 deg) that makes it sharp again."""
+    import json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import estimate_track_yaw
+    lane_drive(tmp_path / "input", n=70, imu_yaw_deg=0.6)
+    cfg = tmp_path / "lane.yaml"
+    cfg.write_text("window_back: 10.0\nwindow_ahead: 40.0\nneighbour_step: 2.0\nsearch_margin: 2.0\n")
+    out = tmp_path / "out"
+    estimate_track_yaw.main(["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--frames", "2",
+                             "--config", str(cfg), "--max-deg", "1.0", "--step-deg", "0.2", "--figures", "1",
+                             "--out", str(out)])
+    s = json.loads((out / "summary.json").read_text())
+    assert s["estimate_deg"] == pytest.approx(-0.6, abs=0.21)
+    assert s["sharpness_rel"][s["grid_deg"].index(s["estimate_deg"])] > 1.05      # clearly sharper than uncorrected
+    assert (out / "curves.png").exists() and len(list((out / "frames").glob("*.png"))) == 1
+
+
+def test_the_lane_teacher_reads_the_heading_correction(tmp_path):
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import run_lane_teacher
+    table = tmp_path / "corrections.yaml"
+    table.write_text("# comment\n" + DRIVE + ":\n  track_yaw_deg: 0.35\n")
+    assert run_lane_teacher.track_yaw_for(DRIVE, None, table) == 0.35
+    assert run_lane_teacher.track_yaw_for(DRIVE, -0.2, table) == -0.2              # the command line wins
+    assert run_lane_teacher.track_yaw_for("other_drive", None, table) == 0.0
+    assert run_lane_teacher.track_yaw_for(DRIVE, None, tmp_path / "missing.yaml") == 0.0
+    assert run_lane_teacher.track_yaw_for(DRIVE, None) == 0.0                        # the committed file: no entry yet
 
 
 def test_the_frame_index_and_a_distance_rule_split_come_from_the_oxts_poses(tmp_path):

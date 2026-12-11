@@ -10,6 +10,13 @@ Poses (only for the lane teacher, which accumulates scans): from the drive's OXT
 the raw devkit's convertOxtsToPose does, and calib_imu_to_velo.txt for the IMU-to-Velodyne transform. GPS/IMU poses are
 less precise than KITTI-360's SLAM poses, so accumulated markings may come out slightly blurred.
 
+track_yaw_deg (2026-12-11): a heading correction of that chain. On drive 0042, notebook 11's offset diagnosis found the
+lane teacher's accumulated paint turned right of the current scan's own paint, more with distance and the same in
+almost every frame: a constant heading error between the GPS/IMU track and the Velodyne (the yaw of calib_imu_to_velo
+or a bias of the OXTS heading; for relative poses the two are the same). The correction turns the travelled
+displacement, as the Velodyne sees it, by track_yaw_deg (positive: to the left). It is estimated per drive from the
+LiDAR alone (scripts/estimate_track_yaw.py) and only changes the poses: images, scans and the camera are untouched.
+
 Scans come back as a prepared KITTI-360 scan does: float32 [N, 5] (x, y, z, intensity, ring), the ring recovered from
 the raw point order before cropping to the same box. Same sensor (HDL-64E) and axes (x forward, y left, z up).
 """
@@ -63,9 +70,10 @@ def find_calibration(drive_dir) -> Path:
 class KittiRawSequence:
     """A KITTI raw drive with what predict.py and ScanFrames read: camera, usable_frames, fid, image, points."""
 
-    def __init__(self, drive_dir, cam: int = 2, crop: CropBox = CropBox()):
+    def __init__(self, drive_dir, cam: int = 2, crop: CropBox = CropBox(), track_yaw_deg: float = 0.0):
         self.drive = Path(drive_dir)
         self.sequence, self.cam, self.crop = self.drive.name, cam, crop
+        self.track_yaw_deg = float(track_yaw_deg)          # heading correction of the poses (module docstring)
         self.paths = {"calibration": find_calibration(self.drive),
                       "images": self.drive / f"image_{cam:02d}" / "data",
                       "scans": self.drive / "velodyne_points" / "data",
@@ -73,13 +81,22 @@ class KittiRawSequence:
         self.camera = kitti_raw_camera(self.paths["calibration"], cam)
 
     @cached_property
-    def T_pose_lidar(self) -> np.ndarray:
-        """Velodyne -> IMU (the OXTS pose frame), from calib_imu_to_velo.txt (IMU -> Velodyne)."""
+    def _T_pose_lidar_calib(self) -> np.ndarray:
         path = self.paths["calibration"] / IMU_CALIB
         if not path.is_file():
             raise FileNotFoundError(f"no {IMU_CALIB} in {self.paths['calibration']}: poses need it")
         c = read_calib_file(path)
         return invert_rigid(rigid(c["R"].reshape(3, 3), c["T"]))
+
+    @property
+    def T_pose_lidar(self) -> np.ndarray:
+        """Velodyne -> IMU (the OXTS pose frame), from calib_imu_to_velo.txt (IMU -> Velodyne), with the heading
+        correction: T @ Rz(-track_yaw) turns every displacement seen in the Velodyne frame by +track_yaw."""
+        if not self.track_yaw_deg:
+            return self._T_pose_lidar_calib
+        a = np.radians(-self.track_yaw_deg)
+        Rz = np.array([[np.cos(a), -np.sin(a), 0.0], [np.sin(a), np.cos(a), 0.0], [0.0, 0.0, 1.0]])
+        return self._T_pose_lidar_calib @ rigid(Rz, np.zeros(3))
 
     @cached_property
     def _T_world_imu(self) -> dict[int, np.ndarray]:
@@ -131,18 +148,20 @@ class KittiRawSequence:
         keep = self.crop.mask(raw)
         return np.column_stack([raw[keep], ring[keep]]).astype(np.float32)
 
-    def staged(self, frames, stage_dir, threads: int = 32, log=print) -> "KittiRawSequence":
-        """The same drive with these frames' images and scans, the calibration and every OXTS file (poses need the
-        whole path) copied to stage_dir/<drive> with parallel readers: /kaggle/input is slow per file."""
+    def staged(self, frames, stage_dir, threads: int = 32, log=print, images: bool = True) -> "KittiRawSequence":
+        """The same drive with these frames' images (unless images=False) and scans, the calibration and every OXTS
+        file (poses need the whole path) copied to stage_dir/<drive> with parallel readers: /kaggle/input is slow per
+        file. The heading correction carries over."""
         from ..utils.staging import parallel_copy
 
         dst = Path(stage_dir) / self.sequence
         names = CALIB_FILES + ((IMU_CALIB,) if (self.paths["calibration"] / IMU_CALIB).is_file() else ())
         jobs = [(self.paths["calibration"] / name, dst / name) for name in names]
         jobs += [(p, dst / "oxts" / "data" / p.name) for p in sorted(self.paths["oxts"].glob("*.txt"))]
-        per_frame = (("images", f"image_{self.cam:02d}", ".png"), ("scans", "velodyne_points", ".bin"))
+        per_frame = ((("images", f"image_{self.cam:02d}", ".png"),) if images else ()) \
+            + (("scans", "velodyne_points", ".bin"),)
         for f in sorted({int(f) for f in frames}):
             for key, folder, suffix in per_frame:
                 jobs.append((self.paths[key] / f"{f:010d}{suffix}", dst / folder / "data" / f"{f:010d}{suffix}"))
         parallel_copy(jobs, threads, log)
-        return KittiRawSequence(dst, self.cam, self.crop)
+        return KittiRawSequence(dst, self.cam, self.crop, self.track_yaw_deg)

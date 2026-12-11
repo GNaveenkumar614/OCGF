@@ -1,0 +1,15 @@
+# Heading corrections of the KITTI raw GPS/IMU -> Velodyne pose chain, per drive (KittiRawSequence track_yaw_deg).
+#
+# Why (2026-12-11, branch lanes/v2-camera-teacher): on drive 0042 the lane teacher's accumulated paint lay right of the
+# current scan's own paint, more with distance and the same in almost every frame (notebook 11's offset diagnosis): a
+# constant heading error between the GPS/IMU track and the Velodyne. track_yaw_deg turns the travelled displacement,
+# as the Velodyne sees it, by that angle (positive: to the left). It changes the poses only.
+#
+# Each value is estimated from the LiDAR alone by scripts/estimate_track_yaw.py (notebook 10): the heading that makes
+# the accumulated road paint sharpest. Never from camera models or labels. run_lane_teacher.py reads this file unless
+# --track-yaw-deg is given; drives not listed get 0.
+#
+# <drive>:
+#   track_yaw_deg: <degrees>
+#   estimated: <date, frames, git commit of the estimate>
+{}

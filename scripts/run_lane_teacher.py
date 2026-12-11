@@ -14,6 +14,9 @@ order. Each frame accumulates the road-surface returns of the scans within windo
 OXTS pose, and the 5 m sampling follows the poses. Writes <out>/<sequence>/<frame>.npz, frames.jsonl, manifest.json
 and qa/<frame>.png. Neither dataset has lane ground truth here: the QA images are the check, and nothing is tuned on
 any labels.
+
+KITTI raw poses take the drive's heading correction (--track-yaw-deg, else its entry in
+configs/data_sources/kitti_raw_pose_corrections.yaml, else 0; see ocgf/datasets/kitti_raw.py). The manifest records it.
 """
 import argparse
 import json
@@ -34,7 +37,17 @@ from ocgf.teachers.lane.label import LANE_GRID, LaneTeacher, frame_stats, save_r
 from ocgf.utils.provenance import write_manifest
 
 REPO = Path(__file__).resolve().parents[1]
+POSE_CORRECTIONS = REPO / "configs" / "data_sources" / "kitti_raw_pose_corrections.yaml"
 PAINT, EGO, PATH = (1.0, 0.85, 0.0), (0.0, 0.8, 1.0), (1.0, 0.2, 0.8)
+
+
+def track_yaw_for(sequence: str, given=None, path: Path = POSE_CORRECTIONS) -> float:
+    """The KITTI raw drive's heading correction: `given` if set, else its entry in the corrections file, else 0."""
+    if given is not None:
+        return float(given)
+    import yaml
+    table = (yaml.safe_load(path.read_text()) if path.exists() else None) or {}
+    return float((table.get(sequence) or {}).get("track_yaw_deg") or 0.0)
 EDGE_COLOURS = {1: EGO, 2: (0.3, 1.0, 0.3), 3: (1.0, 0.25, 0.25)}    # ego_lane.py boundary kinds: paint, kerb, obstacle
 
 
@@ -119,6 +132,8 @@ def main(argv=None):
     p.add_argument("--qa", type=int, default=6)
     p.add_argument("--stage-dir", type=Path, help="copy the scans the frames accumulate here first")
     p.add_argument("--threads", type=int, default=32)
+    p.add_argument("--track-yaw-deg", type=float, default=None,
+                   help="KITTI raw heading correction (default: the drive's entry in kitti_raw_pose_corrections.yaml)")
     args = p.parse_args(argv)
 
     import yaml
@@ -127,13 +142,14 @@ def main(argv=None):
         drive = find_kitti_raw(args.kitti_raw, args.sequence)
         if drive is None:
             raise SystemExit(f"no KITTI raw drive {args.sequence or ''} under {args.kitti_raw}")
-        seq = KittiRawSequence(drive)
+        seq = KittiRawSequence(drive, track_yaw_deg=track_yaw_for(drive.name, args.track_yaw_deg))
         teacher = LaneTeacher(seq, cfg)
         have = set(teacher.frames.tolist())
         frames = [int(f) for f in seq.usable_frames() if int(f) in have]
         if not args.all_frames:
             frames = every_metres(frames, teacher, 5.0)
-        print(f"KITTI raw drive {drive}: {len(have)} scans with an OXTS pose", flush=True)
+        print(f"KITTI raw drive {drive}: {len(have)} scans with an OXTS pose; heading correction "
+              f"{seq.track_yaw_deg:+.2f} deg", flush=True)
     else:
         seq = (Kitti360Sequence(args.dataset_map) if args.dataset_map else
                Kitti360Sequence(sequence=args.sequence, components=prepared_drive(args.input_root, args.sequence)))
@@ -188,6 +204,7 @@ def main(argv=None):
                "frames_with_paint": sum(r["paint"] > 0 for r in rows)}
     write_manifest(out / "manifest.json", teacher="lane", dataset=seq.fid(0).split("/")[0], sequence=seq.sequence,
                    poses="oxts" if isinstance(seq, KittiRawSequence) else "slam", config=cfg.to_dict(),
+                   track_yaw_deg=seq.track_yaw_deg if isinstance(seq, KittiRawSequence) else None,
                    frames=len(rows), lane_grid=[LANE_GRID.res, *LANE_GRID.shape], **summary)
     print("done: " + json.dumps(summary))
 
