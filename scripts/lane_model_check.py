@@ -51,6 +51,20 @@ paint at 5-10 m, where both sensors should see the same lines:
              scan's road returns coloured by intensity (no scan accumulation, so only the calibration is tested); the
              line models. The photo decides: red (conflict) on paint you can see means the LiDAR teacher missed that
              paint; LiDAR paint beside the visible paint means an offset
+
+Offset diagnosis (2026-12-11; --no-diagnosis skips it). The first full run put every model's lines left of the
+teacher's paint, by the same amount, growing with distance (0 at 5-10 m, 0.25-0.375 m at 30-50 m): shared geometry,
+not a model. Where it comes from decides the fix, so the diagnosis separates the candidates:
+  scan reference    this scan's own bright road returns (intensity / ring median >= 1.6, 5-25 m): LiDAR with no scan
+                    accumulation and no camera. teacher_vs_scan and camera_vs_scan give each map's offset from it: the
+                    teacher off it -> the teacher's accumulation (GPS/IMU poses); the camera off it -> the camera side
+  sides_vs_teacher  the camera's offset from the teacher left and right of the car: the same sign on both sides ->
+                    a turn (calibration or poses); opposite signs -> the lifting height (lines pulled to or pushed from
+                    the centre)
+  searches          the camera map turned (YAW_GRID_DEG, about the LiDAR origin, + = left) or lifted higher or lower
+                    (DZ_GRID_M): the value that lines up most reference cells, against the teacher (10-50 m) and against
+                    the scan (5-25 m), pooled and per frame (a narrow per-frame spread -> a fixed error such as the
+                    calibration; a wide one -> pose noise)
 """
 import argparse
 import json
@@ -79,6 +93,14 @@ MATCH_M = 0.25                           # a camera line this close to LiDAR pai
 MISS_M = 1.0                             # none this close: the camera missed that LiDAR paint
 SHIFTS_M = np.arange(-4, 5) * LANE_GRID.res   # sideways shifts tried, -0.5 ... 0.5 m
 REFEREE_RANGE_M = 60.0                   # the referee crop starts at the image row of a flat road this far ahead
+YAW_GRID_DEG = np.round(np.arange(-1.0, 1.0 + 1e-9, 0.1), 2) + 0.0   # offset diagnosis: turns of the camera map tried
+DZ_GRID_M = np.round(np.arange(-0.3, 0.3 + 1e-9, 0.05), 2) + 0.0     # ... and lifting heights (m above z_lane); + 0.0: no -0
+SCAN_PAINT_RATIO = 1.6                   # a road return this much brighter than its ring's median: paint, one scan
+SCAN_RANGE_M = (5.0, 25.0)               # where one scan shows paint (the scan reference)
+TEACHER_RANGE_M = (10.0, 50.0)           # where the searches compare with the teacher
+SCAN_BANDS = ((5.0, 10.0), (10.0, 20.0), (20.0, 25.0))
+MIN_REF_CELLS = 20                       # a frame's own best turn / height needs this many reference cells
+CLOSE_M = 0.375                          # the searches' closeness falls from 1 on the line to 0 at this offset
 UFLD_DATASETS = {"CULane": {"aspect": 590 / 1640, "rows": (0.42, 1.0), "module": "model.model_culane"},
                  "CurveLanes": {"aspect": 1440 / 2560, "rows": (0.4, 1.0), "module": "model.model_curvelanes"}}
 YOLOP_TILE = (384, 640)                  # (height, width) the released YOLOPv2 weights were traced with
@@ -204,10 +226,16 @@ def lines_score(lanes, shape, dist: np.ndarray, fx: float, width_m: float = LINE
     return out
 
 
-def cell_pixels(z_lane: np.ndarray, camera):
-    """For every lane-grid cell, the pixel (u, v, rounded) of its road point at z_lane, and whether the camera sees it."""
+def cell_pixels(z_lane: np.ndarray, camera, yaw_deg: float = 0.0, dz: float = 0.0):
+    """For every lane-grid cell, the pixel (u, v, rounded) of its road point at z_lane, and whether the camera sees it.
+    yaw_deg / dz (the offset diagnosis): the lifted camera map turned by yaw_deg about the LiDAR origin (positive: to
+    the left) / lifted at z_lane + dz."""
     xs, ys = LANE_GRID.center_grid()
-    uv, _, valid = project(np.column_stack([xs.ravel(), ys.ravel(), np.asarray(z_lane).ravel()]), camera)
+    if yaw_deg:
+        a = np.radians(-yaw_deg)                                   # map(p) = camera(R(-yaw) p): turned by +yaw
+        xs, ys = np.cos(a) * xs - np.sin(a) * ys, np.sin(a) * xs + np.cos(a) * ys
+    z = np.asarray(z_lane, np.float64) + dz
+    uv, _, valid = project(np.column_stack([xs.ravel(), ys.ravel(), np.broadcast_to(z, xs.shape).ravel()]), camera)
     valid = valid & np.isfinite(uv).all(axis=1)
     u = np.zeros(xs.size, int)
     v = np.zeros(xs.size, int)
@@ -257,24 +285,43 @@ def fusion_preview(score: np.ndarray, paint: np.ndarray, z_lane: np.ndarray, cam
 
 
 def row_centres(mask: np.ndarray) -> np.ndarray:
-    """One cell per run of consecutive marked cells along y in every grid row (x): a line thinned to its centre."""
+    """The middle of every run of consecutive marked cells along y in every grid row (x): a line thinned to its centre
+    line. A run of even length keeps both middle cells, so thinning does not pull lines half a cell to one side."""
     m = np.pad(np.asarray(mask, bool), ((0, 0), (1, 1))).astype(np.int8)
     d = np.diff(m, axis=1)
     sx, sy = np.nonzero(d == 1)                                    # first cell of a run (original index)
     _, ey = np.nonzero(d == -1)                                    # one past its last cell
     out = np.zeros(np.shape(mask), bool)
     out[sx, (sy + ey - 1) // 2] = True
+    out[sx, (sy + ey) // 2] = True                                 # the same cell for odd runs
     return out
+
+
+def nearest_line(cam: np.ndarray):
+    """For every grid cell: the distance (cells) to the nearest marked cell and that cell's y index. None if empty."""
+    if not cam.any():
+        return None
+    dist, idx = distance_transform_edt(~cam, return_indices=True)
+    return dist, idx[1]
 
 
 def offsets(cam: np.ndarray, lidar: np.ndarray, res: float = LANE_GRID.res):
     """For every marked LiDAR cell (row-major order): the distance (m) to the nearest camera cell and its sideways
     component (m, camera minus LiDAR: + = the camera line lies to the left). inf / NaN when the camera map is empty."""
     lx, ly = np.nonzero(lidar)
-    if not cam.any():
+    near = nearest_line(cam)
+    if near is None:
         return np.full(len(lx), np.inf), np.full(len(lx), np.nan)
-    dist, idx = distance_transform_edt(~cam, return_indices=True)
-    return dist[lx, ly] * res, (idx[1][lx, ly] - ly) * res
+    return near[0][lx, ly] * res, (near[1][lx, ly] - ly) * res
+
+
+def reference_offsets(cam: np.ndarray, ref: np.ndarray):
+    """For every reference cell (row-major): its centre (x, y), and the distance and sideways offset (m, + = the map's
+    line lies to the left) to the nearest line of the map `cam`, thinned to one cell per line and row."""
+    rx, ry = np.nonzero(ref)
+    dist, dy = offsets(row_centres(cam), ref)
+    xc, yc = LANE_GRID.centers()
+    return xc[rx], yc[ry], dist, dy
 
 
 def alignment(cam: np.ndarray, seen: np.ndarray, paint: np.ndarray, core: float = PAINT_CORE) -> dict:
@@ -307,6 +354,122 @@ def alignment_stats(dist: np.ndarray, dy: np.ndarray, res: float = LANE_GRID.res
             "missed": round(float(np.mean(~matched)), 4), "median_abs_offset_m": med(np.abs(dym)),
             "median_offset_m": med(dym), "lined_up_at_0": round(float(within[zero]), 4),
             "best_shift_m": round(float(SHIFTS_M[best]), 3), "lined_up_at_best": round(float(within[best]), 4)}
+
+
+def scan_paint(points, z_g: np.ndarray, ratio_min: float = SCAN_PAINT_RATIO, max_x: float = SCAN_RANGE_M[1]):
+    """Lane-grid cells holding a bright road return of this scan alone (no accumulation, no camera): the reference that
+    tells the camera's geometry from the teacher's scan accumulation."""
+    xyz, ratio = road_returns(points, z_g)
+    keep = (ratio >= ratio_min) & (xyz[:, 0] < max_x) & LANE_GRID.inside(xyz[:, 0], xyz[:, 1])
+    out = np.zeros(LANE_GRID.shape, bool)
+    ix, iy = LANE_GRID.index(xyz[keep, 0], xyz[keep, 1])
+    out[ix, iy] = True
+    return out
+
+
+def closeness(near, ref: np.ndarray, lo: float, hi: float, res: float = LANE_GRID.res) -> tuple[float, int]:
+    """(summed closeness, reference cells) over the reference cells in [lo, hi) m. A cell's closeness is
+    1 - |sideways offset| / CLOSE_M to the nearest line of the map (near = nearest_line()), 0 beyond CLOSE_M or with no
+    line within MISS_M: unlike a share within a tolerance it keeps falling as the lines move apart, so the searches
+    find a sharp best value."""
+    rx, ry = np.nonzero(ref)
+    x = LANE_GRID.centers()[0][rx]
+    sel = (x >= lo) & (x < hi)
+    if near is None or not sel.any():
+        return 0.0, int(sel.sum())
+    d, dy = near[0][rx, ry] * res, (near[1][rx, ry] - ry) * res
+    c = np.where(sel & (d <= MISS_M), np.clip(1.0 - np.abs(dy) / CLOSE_M, 0.0, 1.0), 0.0)
+    return float(c.sum()), int(sel.sum())
+
+
+def diagnose_frame(scores: dict, thresholds: dict, paint: np.ndarray, scan: np.ndarray, z_lane: np.ndarray, camera,
+                   seen: np.ndarray) -> dict:
+    """One frame's material for the offset diagnosis (pooled by diagnosis_summary). Two references: the teacher's paint
+    lines (TEACHER_RANGE_M) and this scan's bright road returns (SCAN_RANGE_M). Per model: the offsets to both, and for
+    every turn (YAW_GRID_DEG) and lifting height (DZ_GRID_M) of the camera map, the closeness to both."""
+    teacher = np.nan_to_num(paint) >= PAINT_CORE
+    refs = {"teacher": (row_centres(teacher) & seen, TEACHER_RANGE_M),
+            "scan": (row_centres(scan) & seen, SCAN_RANGE_M)}
+    out = {"teacher_vs_scan": reference_offsets(teacher, refs["scan"][0]), "models": {}}
+    pix = {"yaw": [cell_pixels(z_lane, camera, yaw_deg=a) for a in YAW_GRID_DEG],
+           "height": [cell_pixels(z_lane, camera, dz=d) for d in DZ_GRID_M]}
+    unturned = pix["yaw"][int(np.argmin(np.abs(YAW_GRID_DEG)))]
+    for model, score in scores.items():
+        cells = sample_cells(score, unturned, thresholds[model])[0]
+        m = {"vs_teacher": reference_offsets(cells, refs["teacher"][0]),
+             "vs_scan": reference_offsets(cells, refs["scan"][0])}
+        for kind in ("yaw", "height"):
+            m[kind] = {r: [] for r in refs}
+            for p in pix[kind]:
+                near = nearest_line(row_centres(sample_cells(score, p, thresholds[model])[0]))
+                for r, (ref, (lo, hi)) in refs.items():
+                    m[kind][r].append(closeness(near, ref, lo, hi))
+        out["models"][model] = m
+    return out
+
+
+def _pool(parts):
+    return [np.concatenate([p[k] for p in parts]) if parts else np.zeros(0) for k in range(4)]
+
+
+def _band_stats(parts, bands) -> dict:
+    """alignment_stats per band of pooled reference_offsets() results."""
+    x, _, d, dy = _pool(parts)
+    return {band_name(lo, hi): alignment_stats(d[(x >= lo) & (x < hi)], dy[(x >= lo) & (x < hi)]) for lo, hi in bands}
+
+
+def _side_stats(parts, bands) -> dict:
+    """Per band, the median sideways offset of the matched reference cells left (y >= 0) and right of the car."""
+    x, y, d, dy = _pool(parts)
+    out = {}
+    for lo, hi in bands:
+        sel = (x >= lo) & (x < hi) & (d <= MISS_M)
+        out[band_name(lo, hi)] = {side: {"n": int(s.sum()),
+                                         "median_offset_m": round(float(np.median(dy[s])), 3) if s.any() else None}
+                                  for side, s in (("left", sel & (y >= 0)), ("right", sel & (y < 0)))}
+    return out
+
+
+def _best(share: np.ndarray, grid: np.ndarray) -> int:
+    """Index of the highest share, ties to the value nearest 0."""
+    return int(np.lexsort((np.abs(grid), -share))[0])
+
+
+def frame_best(sums: list, grid: np.ndarray):
+    """One frame's best grid value from its closeness sums; None with fewer than MIN_REF_CELLS reference cells."""
+    s = np.array([c[0] for c in sums], float)
+    return round(float(grid[_best(s, grid)]), 3) if sums[0][1] >= MIN_REF_CELLS and s.max() > 0 else None
+
+
+def _search(frames: list, grid: np.ndarray) -> dict:
+    """A turn or height search pooled over frames: the mean closeness per grid value, the best value, the closeness at
+    0 and at the best, and the spread of each frame's own best (frames with MIN_REF_CELLS reference cells or more)."""
+    total = np.sum([[c[0] for c in f] for f in frames], axis=0).astype(float)
+    cells = float(sum(f[0][1] for f in frames))
+    mean = total / max(cells, 1.0)
+    best, zero = _best(mean, grid), int(np.argmin(np.abs(grid)))
+    own = [b for b in (frame_best(f, grid) for f in frames) if b is not None]
+    q = (lambda p: round(float(np.percentile(own, p)), 3)) if own else (lambda p: None)
+    return {"grid": [round(float(g), 3) for g in grid], "closeness": [round(float(v), 4) for v in mean],
+            "reference_cells": int(cells), "best": round(float(grid[best]), 3),
+            "closeness_at_0": round(float(mean[zero]), 4), "closeness_at_best": round(float(mean[best]), 4),
+            "per_frame_best": {"frames": len(own), "median": q(50), "p25": q(25), "p75": q(75)}}
+
+
+def diagnosis_summary(diags: list) -> dict | None:
+    """The offset diagnosis pooled over frames (see the module docstring)."""
+    if not diags:
+        return None
+    models = [m for m in MODELS if any(m in d["models"] for d in diags)]
+    out = {"teacher_vs_scan": _band_stats([d["teacher_vs_scan"] for d in diags], SCAN_BANDS),
+           "camera_vs_scan": {}, "sides_vs_teacher": {}, "yaw_search_deg": {}, "height_search_m": {}}
+    for m in models:
+        parts = [d["models"][m] for d in diags if m in d["models"]]
+        out["camera_vs_scan"][m] = _band_stats([p["vs_scan"] for p in parts], SCAN_BANDS)
+        out["sides_vs_teacher"][m] = _side_stats([p["vs_teacher"] for p in parts], BANDS)
+        out["yaw_search_deg"][m] = {r: _search([p["yaw"][r] for p in parts], YAW_GRID_DEG) for r in ("teacher", "scan")}
+        out["height_search_m"][m] = {r: _search([p["height"][r] for p in parts], DZ_GRID_M) for r in ("teacher", "scan")}
+    return out
 
 
 def ground_lookup(camera, top: int, z_lane: np.ndarray, z0: float = GROUND_Z):
@@ -780,6 +943,9 @@ def main(argv=None):
     p.add_argument("--ufld-curve-config", default="curvelanes_res34")
     p.add_argument("--device", default=None)
     p.add_argument("--from-masks", action="store_true", help="reuse the saved model outputs in <out> (no models run)")
+    p.add_argument("--no-diagnosis", action="store_true", help="skip the offset diagnosis (turn and height searches)")
+    p.add_argument("--scan-paint-ratio", type=float, default=SCAN_PAINT_RATIO,
+                   help="a road return this much brighter than its ring's median is paint in the scan reference")
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args(argv)
 
@@ -826,7 +992,7 @@ def main(argv=None):
     print(f"{seq.sequence}: {len(frames)} frames; device {device}; image rows per band {dict(zip(BANDS, rows))}; "
           f"referee crop from row {top}")
 
-    per_frame = []
+    per_frame, diags = [], []
     pooled = {m: {band_name(lo, hi): ([], []) for lo, hi in BANDS} for m in MODELS}
     for k, f in enumerate(frames, start=1):
         image = seq.image(f)
@@ -882,6 +1048,14 @@ def main(argv=None):
                 lidar_lines = row_centres(np.nan_to_num(paint) >= PAINT_CORE) & seen
         if paint is not None:
             row["teacher"] = teacher_coverage(paint)
+            if scores and not args.no_diagnosis:
+                thresholds = {m: {"mask2former": args.threshold, "yolopv2": YOLOP_THRESHOLD}.get(m, 0.5) for m in scores}
+                diag = diagnose_frame(scores, thresholds, paint, scan_paint(points, z_g, args.scan_paint_ratio), z_lane,
+                                      cam, pixels[2].reshape(LANE_GRID.shape))
+                diags.append(diag)
+                row["diagnosis"] = {m: {f"{kind}_{r}": frame_best(d[kind][r], grid)
+                                        for kind, grid in (("yaw", YAW_GRID_DEG), ("height", DZ_GRID_M))
+                                        for r in ("teacher", "scan")} for m, d in diag["models"].items()}
         per_frame.append(row)
         draw(args.out / "frames" / f"{fid}.png", seq.fid(f), image, maps, lanes, paint, preview, lifted, lidar_lines,
              args.threshold)
@@ -939,10 +1113,18 @@ def main(argv=None):
         "models": models, "teacher": teacher,
         "precision": {"lines_equivalent": {m: mean_of("lines_equivalent", m) for m in present if m in PIXEL_MODELS},
                       "fusion_preview": fusion, "alignment": aligned},
+        "diagnosis": diagnosis_summary(diags),
         "note": "a zero-shot check; bands are flat-road rows at the nominal LiDAR height; nothing is ground truth",
         "per_frame": per_frame}
     write_json(args.out / "summary.json", summary)
     print(json.dumps({k: summary[k] for k in ("models", "teacher", "precision")}, indent=1))
+    if summary["diagnosis"]:
+        dg = summary["diagnosis"]
+        print("offset diagnosis (best turn of the camera map in degrees, + = left; best lifting height in m):")
+        for m in dg["yaw_search_deg"]:
+            y, h = dg["yaw_search_deg"][m], dg["height_search_m"][m]
+            print(f"  {MODEL_LABELS[m]:22} turn: teacher {y['teacher']['best']:+.1f}, scan {y['scan']['best']:+.1f} | "
+                  f"height: teacher {h['teacher']['best']:+.2f}, scan {h['scan']['best']:+.2f}")
 
 
 if __name__ == "__main__":

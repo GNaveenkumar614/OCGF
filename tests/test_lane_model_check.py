@@ -165,7 +165,8 @@ def test_row_centres_thin_each_run_to_its_middle():
     m = np.zeros((3, 10), bool)
     m[0, 2:5], m[0, 7], m[2, 0:4] = True, True, True
     c = lmc.row_centres(m)
-    assert np.flatnonzero(c[0]).tolist() == [3, 7] and not c[1].any() and np.flatnonzero(c[2]).tolist() == [1]
+    assert np.flatnonzero(c[0]).tolist() == [3, 7] and not c[1].any()
+    assert np.flatnonzero(c[2]).tolist() == [1, 2]                 # an even run keeps both middle cells
 
 
 def test_alignment_measures_a_sideways_offset():
@@ -217,6 +218,117 @@ def test_road_returns_are_normalised_per_ring():
     xyz, ratio = lmc.road_returns(np.vstack([road, above, near]), z_g, grid)
     assert len(xyz) == 61
     assert np.allclose(ratio[:60], 1.0) and ratio[60] == pytest.approx(2.0)
+
+
+LINES_Y = (5.3125, 1.8125, -1.6875, -5.1875)                      # lane lines 3.5 m apart, on lane-grid cell centres
+
+
+def _turn(x, y, deg):
+    a = np.radians(deg)
+    return np.cos(a) * x - np.sin(a) * y, np.sin(a) * x + np.cos(a) * y
+
+
+def _render(cam, deg=0.0, z=lmc.GROUND_Z):
+    """Image score map of the four lines (6-50 m), turned by deg about the LiDAR origin, on a flat road at height z."""
+    from scipy.ndimage import binary_dilation
+    score = np.zeros((cam.height, cam.width), bool)
+    for y0 in LINES_Y:
+        x, y = _turn(np.arange(6.0, 50.0, 0.01), np.full(4400, y0), deg)
+        uv, _, ok = lmc.project(np.column_stack([x, y, np.full_like(x, z)]), cam)
+        score[np.round(uv[ok, 1]).astype(int), np.round(uv[ok, 0]).astype(int)] = True
+    return binary_dilation(score, iterations=1).astype(np.float32)
+
+
+def _lifted_y(cam, score, x_lo, x_hi, y_lo, y_hi, **kw):
+    cells, _ = lmc.sample_cells(score, lmc.cell_pixels(np.full(LANE_GRID.shape, lmc.GROUND_Z), cam, **kw), 0.5)
+    xs, ys = LANE_GRID.center_grid()
+    c = lmc.row_centres(cells) & (xs >= x_lo) & (xs < x_hi) & (ys >= y_lo) & (ys < y_hi)
+    return float(np.median(ys[c]))
+
+
+def test_cell_pixels_turns_and_lifts_the_camera_map():
+    cam = camera()
+    score = _render(cam)
+    assert _lifted_y(cam, score, 38, 42, -2.5, -1) == pytest.approx(-1.6875, abs=0.13)
+    turned = _lifted_y(cam, score, 38, 42, -2.5, 0, yaw_deg=0.5)   # turned left: + 40 m * tan(0.5 deg)
+    assert turned == pytest.approx(-1.6875 + 40 * np.tan(np.radians(0.5)), abs=0.13)
+    h = -0.3 - lmc.GROUND_Z                                        # the test camera's height above the road
+    lifted = _lifted_y(cam, score, 38, 42, -7, -4, dz=0.1)         # lifted 0.1 m: lines move towards the camera
+    assert lifted == pytest.approx(0.05 + (h - 0.1) / h * (-5.1875 - 0.05), abs=0.13)
+
+
+def test_scan_paint_keeps_this_scans_bright_road_returns():
+    from ocgf.geometry.bev_grid import BEVGrid
+    z_g = np.full(BEVGrid().shape, lmc.GROUND_Z, np.float32)
+    rng = np.random.default_rng(1)
+    dark = np.column_stack([rng.uniform(5, 30, 500), rng.uniform(-6, 6, 500), np.full(500, lmc.GROUND_Z),
+                            np.full(500, 0.2), np.zeros(500)])
+    bright = np.column_stack([np.arange(6.0, 30.0, 0.5), np.full(48, -1.75), np.full(48, lmc.GROUND_Z),
+                              np.full(48, 0.5), np.zeros(48)])
+    m = lmc.scan_paint(np.vstack([dark, bright]), z_g)
+    xs, ys = LANE_GRID.center_grid()
+    assert m.sum() == 38                                           # 6 ... 24.5 m: the scan reference stops at 25 m
+    assert np.all(np.abs(ys[m] + 1.75) < 0.07) and xs[m].max() < 25
+
+
+def _scene(cam, camera_deg=0.0, teacher_deg=0.0, ground=lmc.GROUND_Z):
+    """One frame for the diagnosis: the camera sees the lines turned by camera_deg on a road at height `ground` (the
+    lifting assumes GROUND_Z); the teacher's paint is turned by teacher_deg; this scan sees the true lines."""
+    from ocgf.geometry.bev_grid import BEVGrid
+    paint = np.zeros(LANE_GRID.shape, np.float32)
+    for y0 in LINES_Y:
+        x, y = _turn(np.arange(6.0, 50.0, 0.01), np.full(4400, y0), teacher_deg)
+        ok = LANE_GRID.inside(x, y)
+        paint[LANE_GRID.index(x[ok], y[ok])] = 1.0
+    rng = np.random.default_rng(2)
+    dark = np.column_stack([rng.uniform(5, 25, 3000), rng.uniform(-8, 8, 3000), np.full(3000, ground),
+                            np.full(3000, 0.2), np.zeros(3000)])
+    lines = [np.column_stack([np.arange(5.0, 25.0, 0.05), y0 + rng.uniform(-0.05, 0.05, 400), np.full(400, ground),
+                              np.full(400, 0.6), np.zeros(400)]) for y0 in LINES_Y]
+    scan = lmc.scan_paint(np.vstack([dark] + lines), np.full(BEVGrid().shape, ground, np.float32))
+    z_lane = np.full(LANE_GRID.shape, lmc.GROUND_Z)
+    seen = lmc.cell_pixels(z_lane, cam)[2].reshape(LANE_GRID.shape)
+    diag = lmc.diagnose_frame({"ufld_curvelanes": _render(cam, camera_deg, ground)}, {"ufld_curvelanes": 0.5}, paint,
+                              scan, z_lane, cam, seen)
+    return lmc.diagnosis_summary([diag])
+
+
+def test_diagnosis_blames_a_turned_camera():
+    s = _scene(camera(), camera_deg=0.5)
+    turn = s["yaw_search_deg"]["ufld_curvelanes"]
+    assert turn["teacher"]["best"] == pytest.approx(-0.5, abs=0.15)       # turn the camera map back to the right
+    assert turn["scan"]["best"] == pytest.approx(-0.5, abs=0.3)          # ... against the scan too
+    assert turn["teacher"]["closeness_at_best"] > turn["teacher"]["closeness_at_0"] + 0.3
+    assert s["teacher_vs_scan"]["10-20m"]["median_offset_m"] == 0.0       # the teacher sits on the scan's paint
+    sides = s["sides_vs_teacher"]["ufld_curvelanes"]["30-50m"]
+    assert sides["left"]["median_offset_m"] > 0 and sides["right"]["median_offset_m"] > 0   # same sign: a turn
+
+
+def test_diagnosis_blames_a_turned_teacher():
+    s = _scene(camera(), teacher_deg=-0.5)
+    turn = s["yaw_search_deg"]["ufld_curvelanes"]
+    assert turn["teacher"]["best"] == pytest.approx(-0.5, abs=0.15)       # the camera only matches the teacher turned
+    assert turn["scan"]["best"] == pytest.approx(0.0, abs=0.15)          # ... but matches the scan as it is
+    assert s["teacher_vs_scan"]["20-25m"]["median_offset_m"] < -0.1      # the teacher is off the scan's paint
+    assert s["camera_vs_scan"]["ufld_curvelanes"]["20-25m"]["median_offset_m"] == 0.0   # the camera is on it
+
+
+def test_diagnosis_finds_nothing_when_everything_lines_up():
+    s = _scene(camera())
+    for kind in ("yaw_search_deg", "height_search_m"):
+        for ref in ("teacher", "scan"):
+            assert s[kind]["ufld_curvelanes"][ref]["best"] == 0.0
+    assert all(v["median_offset_m"] == 0.0 for v in s["teacher_vs_scan"].values())
+
+
+def test_diagnosis_blames_the_lifting_height():
+    s = _scene(camera(), ground=lmc.GROUND_Z - 0.1)                       # the road lies 0.1 m below the lifting height
+    height = s["height_search_m"]["ufld_curvelanes"]
+    assert height["teacher"]["best"] == pytest.approx(-0.1, abs=0.051)
+    assert height["scan"]["best"] == pytest.approx(-0.1, abs=0.051)
+    sides = s["sides_vs_teacher"]["ufld_curvelanes"]["30-50m"]
+    assert sides["left"]["median_offset_m"] < 0 < sides["right"]["median_offset_m"]   # pulled towards the centre
+    assert s["yaw_search_deg"]["ufld_curvelanes"]["teacher"]["best"] == pytest.approx(0.0, abs=0.15)
 
 
 def test_tiles_cover_the_width_and_the_referee_starts_at_60_m():
