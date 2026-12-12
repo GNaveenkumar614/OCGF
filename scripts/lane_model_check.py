@@ -17,9 +17,9 @@ A check, not a teacher (branch lanes/v2-camera-teacher, approach B decided 2026-
                    its column anchors joined by a quadratic fit (the repo's CurveLanes evaluation decoding)
   teacher          the LiDAR lane teacher's paint map (notebook 10 output), for comparison
 UFLD images are padded at the top to the training set's aspect ratio before the model's resize and bottom crop, so
-the road keeps its shape. The UFLD decoding below is adapted from its demo.py and evaluation/eval_wrapper.py (MIT
-licence, (c) its authors). Every model is optional: --no-mask2former; without --yolop-weights, --ufld-weights or
---ufld-curve-weights that model is skipped.
+the road keeps its shape. The UFLD decoding is adapted from its demo.py and evaluation/eval_wrapper.py (MIT licence;
+ocgf/teachers/lane/ufld.py, shared with lane teacher v2). Every model is optional: --no-mask2former; without
+--yolop-weights, --ufld-weights or --ufld-curve-weights that model is skipped.
 
 Outputs: frames/<frame>.png (each model, the teacher's labels in BEV, the fusion preview, every model lifted to BEV),
 referee/<frame>.png (below), summary.json, and every model's raw output (masks/, masks_yolop/, lanes/, lanes_curve/),
@@ -69,8 +69,6 @@ not a model. Where it comes from decides the fix, so the diagnosis separates the
 import argparse
 import json
 import sys
-import types
-import warnings
 from pathlib import Path
 
 import numpy as np
@@ -80,6 +78,8 @@ from ocgf.datasets.lane_inputs import LANE_GRID, MIN_RING_RETURNS, SURFACE_BAND,
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.geometry.projection import project
 from ocgf.geometry.transforms import invert_rigid
+from ocgf.teachers.lane.ufld import (LaneDetector, fit_lane, pad_to_aspect, pred2coords,  # noqa: F401
+                                     pred2coords_curvelanes)
 
 M2F_NAME = "facebook/mask2former-swin-large-mapillary-vistas-semantic"
 M2F_CLASSES = ("Lane Marking - General", "Lane Marking - Crosswalk")
@@ -101,8 +101,6 @@ TEACHER_RANGE_M = (10.0, 50.0)           # where the searches compare with the t
 SCAN_BANDS = ((5.0, 10.0), (10.0, 20.0), (20.0, 25.0))
 MIN_REF_CELLS = 20                       # a frame's own best turn / height needs this many reference cells
 CLOSE_M = 0.375                          # the searches' closeness falls from 1 on the line to 0 at this offset
-UFLD_DATASETS = {"CULane": {"aspect": 590 / 1640, "rows": (0.42, 1.0), "module": "model.model_culane"},
-                 "CurveLanes": {"aspect": 1440 / 2560, "rows": (0.4, 1.0), "module": "model.model_curvelanes"}}
 YOLOP_TILE = (384, 640)                  # (height, width) the released YOLOPv2 weights were traced with
 LANE_COLORS = ((1.0, 0.85, 0.0), (0.0, 0.8, 1.0), (1.0, 0.3, 0.8), (0.4, 1.0, 0.3))
 OUTCOMES = ("agree", "camera_only", "conflict", "lidar_only")
@@ -140,11 +138,6 @@ def band_rows(camera, height: int, bands=BANDS, z: float = GROUND_Z) -> list[tup
         bottom, top = int(np.clip(np.ceil(uv[0, 1]), 0, height)), int(np.clip(np.floor(uv[1, 1]), 0, height))
         out.append((top, bottom))
     return out
-
-
-def pad_to_aspect(height: int, width: int, aspect: float) -> int:
-    """Rows of padding on top that give the image the aspect ratio height / width (0 if it is already tall enough)."""
-    return max(int(round(width * aspect)) - height, 0)
 
 
 def teacher_coverage(paint: np.ndarray, bands=BANDS) -> dict:
@@ -644,121 +637,6 @@ class LaneLineSegmenter:
             p = torch.from_numpy(np.ascontiguousarray(prob))[None, None]
             prob = F.interpolate(p, size=(h, w), mode="bilinear", align_corners=False)[0, 0].numpy()
         return prob.astype(np.float32)
-
-
-# ---------------------------------------------------------------- UFLD v2 (CULane and CurveLanes weights)
-
-def _lane_points(loc, valid, max_idx, anchors, width, height, rows: bool, local_width: int = 1) -> list:
-    """One lane's points from one anchor family (adapted from UFLD v2, MIT). loc [grid, anchors] logits, valid and
-    max_idx [anchors]. Row anchors: the grid runs across the image width; column anchors: down its height."""
-    import torch
-    num_grid, pts = loc.shape[0], []
-    for k in range(loc.shape[1]):
-        if valid[k]:
-            idx = torch.arange(max(0, int(max_idx[k]) - local_width), min(num_grid - 1, int(max_idx[k]) + local_width) + 1)
-            pos = float((loc[idx, k].softmax(0) * idx.float()).sum() + 0.5) / (num_grid - 1)
-            pts.append((pos * width, float(anchors[k]) * height) if rows else (float(anchors[k]) * width, pos * height))
-    return pts
-
-
-def pred2coords(pred, row_anchor, col_anchor, local_width=1, width=1640, height=590):
-    """CULane: lane points in image pixels from UFLD v2's row/column-anchor outputs (adapted from its demo.py, MIT):
-    the two ego-lane lines from the row anchors, the two outer lines from the column anchors."""
-    _, _, num_cls_row, _ = pred["loc_row"].shape
-    _, _, num_cls_col, _ = pred["loc_col"].shape
-    max_row, valid_row = pred["loc_row"].argmax(1).cpu(), pred["exist_row"].argmax(1).cpu()
-    max_col, valid_col = pred["loc_col"].argmax(1).cpu(), pred["exist_col"].argmax(1).cpu()
-    loc_row, loc_col = pred["loc_row"].cpu(), pred["loc_col"].cpu()
-    coords = []
-    for i in (1, 2):
-        if valid_row[0, :, i].sum() > num_cls_row / 2:
-            coords.append(_lane_points(loc_row[0, :, :, i], valid_row[0, :, i], max_row[0, :, i], row_anchor,
-                                       width, height, True, local_width))
-    for i in (0, 3):
-        if valid_col[0, :, i].sum() > num_cls_col / 4:
-            coords.append(_lane_points(loc_col[0, :, :, i], valid_col[0, :, i], max_col[0, :, i], col_anchor,
-                                       width, height, False, local_width))
-    return coords
-
-
-def fit_lane(points, n_x: int = 36, n_y: int = 41) -> list:
-    """UFLD v2's revise_lines_curve_combine (MIT): a quadratic y(x) or x(y), whichever fits the points better,
-    resampled (numpy's least squares instead of the original's leastsq from a random start: the same fit)."""
-    p = np.asarray(points, np.float64)
-    x, y = p[:, 0], p[:, 1]
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore")
-        a = np.polyfit(x, y, 2)
-        b = np.polyfit(y, x, 2)
-    err_y, err_x = np.mean((np.polyval(a, x) - y) ** 2), np.mean((np.polyval(b, y) - x) ** 2)
-    if err_x > err_y:
-        xs = np.linspace(x.min(), x.max(), n_x)
-        ys = np.polyval(a, xs)
-    else:
-        ys = np.linspace(y.min(), y.max(), n_y)
-        xs = np.polyval(b, ys)
-    return list(zip(xs.tolist(), ys.tolist()))
-
-
-def pred2coords_curvelanes(pred, row_anchor, col_anchor, width, height, local_width=1):
-    """CurveLanes (UFLD v2's evaluation decoding, MIT): every lane from its row anchors and its column anchors, each
-    family kept where more than a quarter of its anchors see the lane, the points joined by fit_lane."""
-    _, _, num_cls_row, num_lanes = pred["loc_row"].shape
-    _, _, num_cls_col, _ = pred["loc_col"].shape
-    max_row, valid_row = pred["loc_row"].argmax(1).cpu(), pred["exist_row"].argmax(1).cpu()
-    max_col, valid_col = pred["loc_col"].argmax(1).cpu(), pred["exist_col"].argmax(1).cpu()
-    loc_row, loc_col = pred["loc_row"].cpu(), pred["loc_col"].cpu()
-    lanes = []
-    for i in range(num_lanes):
-        pts = []
-        if valid_row[0, :, i].sum() > num_cls_row / 4:
-            pts += _lane_points(loc_row[0, :, :, i], valid_row[0, :, i], max_row[0, :, i], row_anchor,
-                                width, height, True, local_width)
-        if valid_col[0, :, i].sum() > num_cls_col / 4:
-            pts += _lane_points(loc_col[0, :, :, i], valid_col[0, :, i], max_col[0, :, i], col_anchor,
-                                width, height, False, local_width)
-        if len(pts) >= 3:
-            lanes.append(fit_lane(pts))
-    return lanes
-
-
-class LaneDetector:
-    def __init__(self, repo: Path, weights: Path, config: str, device: str):
-        import importlib
-        import torch
-        import torchvision.transforms as T
-        if str(repo) not in sys.path:
-            sys.path.insert(0, str(repo))
-        # the repo's utils.common imports its DALI training loader; inference does not need it
-        sys.modules.setdefault("data.dali_data", types.SimpleNamespace(TrainCollect=None))
-        from utils.config import Config
-        cfg = Config.fromfile(str(repo / "configs" / f"{config}.py"))
-        spec = UFLD_DATASETS.get(cfg.dataset)
-        if spec is None:
-            raise SystemExit(f"{config}: only {sorted(UFLD_DATASETS)} configs are wired here (got {cfg.dataset})")
-        cfg.row_anchor, cfg.col_anchor = np.linspace(*spec["rows"], cfg.num_row), np.linspace(0, 1, cfg.num_col)
-        model = importlib.import_module(spec["module"]).get_model(cfg)                  # moves itself to CUDA
-        state = torch.load(weights, map_location="cpu")
-        state = state.get("model", state)
-        model.load_state_dict({k[7:] if k.startswith("module.") else k: v for k, v in state.items()}, strict=False)
-        self.model, self.cfg, self.torch, self.device = model.eval(), cfg, torch, device
-        self.aspect = spec["aspect"]
-        self.decode = pred2coords if cfg.dataset == "CULane" else pred2coords_curvelanes
-        self.transform = T.Compose([T.Resize((int(cfg.train_height / cfg.crop_ratio), cfg.train_width)), T.ToTensor(),
-                                    T.Normalize((0.485, 0.456, 0.406), (0.229, 0.224, 0.225))])
-
-    def __call__(self, image: np.ndarray) -> list:
-        """Lane lines as lists of (x, y) in the original image's pixels."""
-        from PIL import Image
-        h, w = image.shape[:2]
-        pad = pad_to_aspect(h, w, self.aspect)
-        padded = np.concatenate([np.zeros((pad, w, 3), image.dtype), image]) if pad else image
-        x = self.transform(Image.fromarray(padded))[:, -self.cfg.train_height:, :][None].to(self.device)
-        with self.torch.no_grad():
-            pred = self.model(x)
-        lanes = self.decode(pred, self.cfg.row_anchor, self.cfg.col_anchor, width=w, height=h + pad)
-        lanes = [[(px, py - pad) for px, py in lane if py - pad >= 0 and -0.5 <= px < w - 0.5] for lane in lanes]
-        return [lane for lane in lanes if len(lane) >= 2]
 
 
 # ---------------------------------------------------------------- figures

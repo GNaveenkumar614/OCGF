@@ -148,17 +148,28 @@ def observed(counts: np.ndarray, fine: BEVGrid, radius: float) -> np.ndarray:
 
 
 def paint_heatmap(paint: np.ndarray, uncertain: np.ndarray, known: np.ndarray, fine: BEVGrid, lane: BEVGrid,
-                  cfg: LaneConfig) -> np.ndarray:
+                  cfg: LaneConfig, added: np.ndarray | None = None, added_score: np.ndarray | None = None,
+                  conflict: np.ndarray | None = None) -> np.ndarray:
     """[nx, ny] float32 on the lane grid: exp(-d^2 / 2 sigma^2), d = distance to the nearest paint cell; NaN where
-    unknown, and where uncertain paint lies within heatmap_sigma of a cell whose target would be below 0.5."""
+    unknown, and where uncertain paint lies within heatmap_sigma of a cell whose target would be below 0.5.
+    Lane teacher v2 (camera.py), all on the fine raster: camera paint the LiDAR could not decide (`added`) adds
+    score x exp(-d^2 / 2 sigma^2) where that is higher (score: added_score at the nearest added cell) and makes the
+    cells within 2 sigma of it known; camera paint on asphalt the LiDAR saw as clear (`conflict`) is ignored like
+    uncertain paint. Without them the result is v1's."""
+    s2 = 2 * cfg.heatmap_sigma ** 2
     if paint.any():
         d = ndimage.distance_transform_edt(~paint, sampling=fine.res)
-        heat = np.exp(-on_grid(d, fine, lane) ** 2 / (2 * cfg.heatmap_sigma ** 2))
+        heat = np.exp(-on_grid(d, fine, lane) ** 2 / s2)
     else:
         heat = np.zeros(lane.shape)
-    if uncertain.any():
-        near = on_grid(ndimage.binary_dilation(uncertain, structure=_disc(cfg.heatmap_sigma, fine.res)), fine, lane)
-        heat = np.where(near & (heat < 0.5), np.nan, heat)
+    if added is not None and added.any():
+        d, (ix, iy) = ndimage.distance_transform_edt(~added, sampling=fine.res, return_indices=True)
+        heat = np.maximum(heat, on_grid(added_score[ix, iy] * np.exp(-d ** 2 / s2), fine, lane))
+        known = known | on_grid(d <= 2 * cfg.heatmap_sigma, fine, lane)
+    for ignore in (uncertain, conflict):
+        if ignore is not None and ignore.any():
+            near = on_grid(ndimage.binary_dilation(ignore, structure=_disc(cfg.heatmap_sigma, fine.res)), fine, lane)
+            heat = np.where(near & (heat < 0.5), np.nan, heat)
     return np.where(known, heat, np.nan).astype(np.float32)
 
 

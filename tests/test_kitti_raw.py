@@ -213,7 +213,8 @@ def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
     lane_drive(tmp_path / "input")
     out = tmp_path / "out"
     run_lane_teacher.main(["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--out", str(out),
-                           "--frames", "30-30", "--qa", "1", "--stage-dir", str(tmp_path / "stage"), "--threads", "4"])
+                           "--frames", "30-30", "--qa", "1", "--stage-dir", str(tmp_path / "stage"), "--threads", "4",
+                           "--track-yaw-deg", "0"])     # the synthetic IMU calibration is exact; the file holds 0042's real +0.5
     r = load_result(out / DRIVE / "0000000030.npz")
     _, ys = LANE_GRID.centers()
     xs, _ = LANE_GRID.centers()
@@ -224,7 +225,7 @@ def test_the_lane_teacher_runs_on_a_raw_drive_with_oxts_poses(tmp_path):
     assert r["ego_status"] == "ok" and (out / DRIVE / "qa" / "0000000030.png").exists()
     import json
     m = json.loads((out / DRIVE / "manifest.json").read_text())
-    assert m["dataset"] == "kitti_raw" and m["poses"] == "oxts" and m["frames"] == 1
+    assert m["dataset"] == "kitti_raw" and m["poses"] == "oxts" and m["frames"] == 1 and m["track_yaw_deg"] == 0.0
 
 
 def test_the_heading_estimate_finds_a_turned_imu_calibration(tmp_path):
@@ -259,7 +260,8 @@ def test_the_lane_teacher_reads_the_heading_correction(tmp_path):
     assert run_lane_teacher.track_yaw_for(DRIVE, -0.2, table) == -0.2              # the command line wins
     assert run_lane_teacher.track_yaw_for("other_drive", None, table) == 0.0
     assert run_lane_teacher.track_yaw_for(DRIVE, None, tmp_path / "missing.yaml") == 0.0
-    assert run_lane_teacher.track_yaw_for(DRIVE, None) == 0.0                        # the committed file: no entry yet
+    assert run_lane_teacher.track_yaw_for(DRIVE, None) == 0.5                        # the committed file (2026-12-12)
+    assert run_lane_teacher.track_yaw_for("2011_09_26_drive_0001_sync", None) == 0.0  # a drive without an entry
 
 
 def test_the_frame_index_and_a_distance_rule_split_come_from_the_oxts_poses(tmp_path):

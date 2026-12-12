@@ -17,6 +17,12 @@ any labels.
 
 KITTI raw poses take the drive's heading correction (--track-yaw-deg, else its entry in
 configs/data_sources/kitti_raw_pose_corrections.yaml, else 0; see ocgf/datasets/kitti_raw.py). The manifest records it.
+
+Lane teacher v2 (--camera-lines, with --config configs/teachers/lane_v2.yaml): the camera lane lines of
+scripts/run_lane_camera.py (found under the given folder by their manifest) are fused with the LiDAR paint
+(ocgf/teachers/lane/camera.py). A frame without a camera file is labelled from the LiDAR alone (camera_status
+missing). frames.jsonl gets per-frame fine-cell counts (camera lines by outcome; LiDAR paint the camera can see, and
+the part of it with no camera line), and the manifest the pooled shares.
 """
 import argparse
 import json
@@ -28,10 +34,11 @@ from matplotlib.figure import Figure
 
 from ocgf.datasets.kitti360 import Kitti360Sequence, stage_drive
 from ocgf.datasets.kitti_raw import KittiRawSequence
-from ocgf.datasets.locate import describe_prepared, find_kitti_raw, prepared_drive
+from ocgf.datasets.locate import describe_prepared, find_kitti_raw, find_outputs, prepared_drive
 from ocgf.geometry.bev_grid import BEVGrid
 from ocgf.geometry.ground import ground_surface
 from ocgf.geometry.projection import project
+from ocgf.teachers.lane.camera import read_lines
 from ocgf.teachers.lane.config import LaneConfig
 from ocgf.teachers.lane.label import LANE_GRID, LaneTeacher, frame_stats, save_result
 from ocgf.utils.provenance import write_manifest
@@ -39,6 +46,7 @@ from ocgf.utils.provenance import write_manifest
 REPO = Path(__file__).resolve().parents[1]
 POSE_CORRECTIONS = REPO / "configs" / "data_sources" / "kitti_raw_pose_corrections.yaml"
 PAINT, EGO, PATH = (1.0, 0.85, 0.0), (0.0, 0.8, 1.0), (1.0, 0.2, 0.8)
+CAM_ADDED, CAM_CONFLICT, CAM_LINE = (0.3, 0.6, 1.0), (0.9, 0.1, 0.1), (0.45, 0.75, 1.0)   # lane teacher v2
 
 
 def track_yaw_for(sequence: str, given=None, path: Path = POSE_CORRECTIONS) -> float:
@@ -51,9 +59,11 @@ def track_yaw_for(sequence: str, given=None, path: Path = POSE_CORRECTIONS) -> f
 EDGE_COLOURS = {1: EGO, 2: (0.3, 1.0, 0.3), 3: (1.0, 0.25, 0.25)}    # ego_lane.py boundary kinds: paint, kerb, obstacle
 
 
-def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGrid):
+def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGrid, lines: dict | None = None):
     """Top left: accumulated road-surface contrast (5 cm) with paint (yellow), the path (magenta) and the ego-lane
-    boundaries by kind. Top right: the lane target and the ego lane. Bottom: both drawn on the camera image."""
+    boundaries by kind; with camera lines (v2) also the camera paint the LiDAR could not decide (blue, added) and the
+    camera paint on clear asphalt (red, ignored). Top right: the lane target and the ego lane. Bottom: both drawn on
+    the camera image, with the camera model's lines (light blue)."""
     fig = Figure(figsize=(16, 10))
     ext = (fine.y_max, fine.y_min, fine.x_min, fine.x_max)
     ax = fig.add_axes([0.03, 0.42, 0.3, 0.54])
@@ -62,6 +72,9 @@ def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGr
     rgba = np.zeros(fine.shape + (4,))
     rgba[result["uncertain_fine"]] = (1.0, 0.45, 0.0, 0.8)
     rgba[result["paint_fine"]] = PAINT + (1.0,)
+    if "camera_added_fine" in result:
+        rgba[result["camera_conflict_fine"]] = CAM_CONFLICT + (0.8,)
+        rgba[result["camera_added_fine"]] = CAM_ADDED + (1.0,)
     ax.imshow(BEVGrid.to_display(rgba.transpose(2, 0, 1)).transpose(1, 2, 0), extent=ext, interpolation="nearest")
     s = result["slices"]
     if len(s):
@@ -73,8 +86,9 @@ def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGr
                 ax.plot(s[k, 1] + np.cos(s[k, 2]) * off[k], s[k, 0] - np.sin(s[k, 2]) * off[k], ".", color=colour,
                         ms=1.5)
     ax.axhline(0, color="white", lw=0.5, ls=":")
-    ax.set_title("road-surface contrast, paint (yellow), uncertain (orange), path (magenta);\nego-lane boundary at "
-                 "paint (cyan), kerb (green), obstacle (red)", fontsize=9)
+    camera_note = "; camera: added (blue), conflict (red)" if "camera_added_fine" in result else ""
+    ax.set_title("road-surface contrast, paint (yellow), uncertain (orange), path (magenta)" + camera_note
+                 + ";\nego-lane boundary at paint (cyan), kerb (green), obstacle (red)", fontsize=9)
     ax.set_xlabel("y (m, left)", fontsize=8)
     ax.set_ylabel("x (m, ahead)", fontsize=8)
     bx = fig.add_axes([0.37, 0.42, 0.3, 0.54])
@@ -91,6 +105,8 @@ def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGr
     bx.set_xlabel("y (m, left)", fontsize=8)
     cx = fig.add_axes([0.01, 0.02, 0.98, 0.36])
     cx.imshow(image)
+    for line in (lines or {}).get("lines", []):
+        cx.plot(line[:, 0], line[:, 1], color=CAM_LINE, lw=0.8, alpha=0.9)
     for g, values, colour, size in ((LANE_GRID, result["paint"], PAINT, 3), (grid, ego, EGO, 6)):
         z_g, _ = ground_surface(points, g)
         xs, ys = g.center_grid()
@@ -101,9 +117,24 @@ def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGr
     cx.set_xlim(-0.5, camera.width - 0.5)
     cx.set_ylim(camera.height - 0.5, -0.5)
     cx.axis("off")
-    cx.set_title(f"{fid}: paint target > 0.5 (yellow) and ego lane (cyan) at the ground surface", fontsize=9)
+    cx.set_title(f"{fid}: paint target > 0.5 (yellow) and ego lane (cyan) at the ground surface"
+                 + (", camera lines (light blue)" if lines is not None else ""), fontsize=9)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=80)
+
+
+def camera_summary(rows: list) -> dict:
+    """Lane teacher v2, pooled over the frames: camera statuses, and fine-cell shares on the BEV grid's area: of the
+    camera-line cells, those that agree with LiDAR paint, are added (LiDAR undecided) or conflict (clear asphalt:
+    ignored); of the LiDAR paint the camera can see, the share with no camera line near it."""
+    count = lambda key: sum(r.get(key, 0) for r in rows)
+    cam, lid = count("camera_cells"), count("lidar_paint_visible")
+    share = lambda n, d: round(n / d, 4) if d else None
+    return {"statuses": {s: sum(r.get("camera_status") == s for r in rows) for s in ("ok", "missing")},
+            "lines_per_frame": round(count("camera_lines") / max(len(rows), 1), 2),
+            "agree": share(count("camera_agree"), cam), "added": share(count("camera_added"), cam),
+            "conflict": share(count("camera_conflict"), cam), "lidar_only": share(count("lidar_only"), lid),
+            "camera_cells": cam, "lidar_paint_visible": lid}
 
 
 def every_metres(frames, teacher: LaneTeacher, step: float) -> list[int]:
@@ -134,6 +165,7 @@ def main(argv=None):
     p.add_argument("--threads", type=int, default=32)
     p.add_argument("--track-yaw-deg", type=float, default=None,
                    help="KITTI raw heading correction (default: the drive's entry in kitti_raw_pose_corrections.yaml)")
+    p.add_argument("--camera-lines", type=Path, help="lane teacher v2: where run_lane_camera.py's output is")
     args = p.parse_args(argv)
 
     import yaml
@@ -176,6 +208,15 @@ def main(argv=None):
         staged.update({k: v for k, v in seq.paths.items() if k in ("images", "image_shards")})   # QA frames only
         seq = Kitti360Sequence(sequence=seq.sequence, components=staged)
         teacher = LaneTeacher(seq, cfg)
+    cam_dir, cam_manifest = None, None
+    if args.camera_lines:
+        found = find_outputs(args.camera_lines, seq.sequence, "teacher", "lane_camera")
+        if not found:
+            raise SystemExit(f"--camera-lines: no camera lines for {seq.sequence} under {args.camera_lines}")
+        cam_dir = found[0]
+        cam_manifest = json.loads((cam_dir / "manifest.json").read_text())
+        print(f"camera lines: {cam_dir} ({cam_manifest.get('model')}, {cam_manifest.get('config')}, "
+              f"{cam_manifest.get('frames')} frames)", flush=True)
     out = args.out / seq.sequence
     out.mkdir(parents=True, exist_ok=True)
     qa = set(np.array(frames)[np.linspace(0, len(frames) - 1, min(args.qa, len(frames))).astype(int)].tolist()) \
@@ -184,14 +225,17 @@ def main(argv=None):
 
     rows, t0 = [], time.time()
     for k, frame in enumerate(frames, start=1):
-        result = teacher.label_frame(frame)
+        lines = read_lines(cam_dir / f"{frame:010d}.json") if cam_dir else None
+        result = teacher.label_frame(frame, lines)
+        if cam_dir and lines is None:
+            result["camera_status"] = "missing"
         save_result(out / f"{frame:010d}.npz", result)
         rows.append({"fid": seq.fid(frame), **frame_stats(result)})
         if frame in qa:
             draw_qa(out / "qa" / f"{frame:010d}.png", seq.fid(frame), seq.image(frame), seq.points(frame), result,
                     seq.camera, teacher.grid, BEVGrid(teacher.grid.x_min - cfg.search_margin,
                                                       teacher.grid.x_max + cfg.search_margin, teacher.grid.y_min,
-                                                      teacher.grid.y_max, cfg.raster_res))
+                                                      teacher.grid.y_max, cfg.raster_res), lines)
         if k % 50 == 0 or k == len(frames):
             print(f"  {k}/{len(frames)} frames, {(time.time() - t0) / k:.2f} s per frame", flush=True)
 
@@ -202,9 +246,15 @@ def main(argv=None):
                "mean_seen": round(float(np.mean([r["seen"] for r in rows])), 4) if rows else None,
                "mean_paint": round(float(np.mean([r["paint"] for r in rows])), 4) if rows else None,
                "frames_with_paint": sum(r["paint"] > 0 for r in rows)}
+    if cam_dir:
+        summary["camera"] = camera_summary(rows)
     write_manifest(out / "manifest.json", teacher="lane", dataset=seq.fid(0).split("/")[0], sequence=seq.sequence,
                    poses="oxts" if isinstance(seq, KittiRawSequence) else "slam", config=cfg.to_dict(),
                    track_yaw_deg=seq.track_yaw_deg if isinstance(seq, KittiRawSequence) else None,
+                   camera_lines=None if cam_dir is None else {
+                       "source": cam_dir, **{k: cam_manifest.get(k) for k in ("model", "trained_on", "config",
+                                                                               "weights", "weights_sha256",
+                                                                               "ufld_commit", "code")}},
                    frames=len(rows), lane_grid=[LANE_GRID.res, *LANE_GRID.shape], **summary)
     print("done: " + json.dumps(summary))
 

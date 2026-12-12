@@ -11,6 +11,10 @@ future and the car's future path, so they are never a model input. Output per fr
              search_margin beyond the grid at both ends
   status     ok | no_surface (no road-surface returns near the frame)
   ego_status ok | no_path (future path shorter than trajectory_length) | no_lines (no lane boundaries found)
+Lane teacher v2 (camera.py), only for frames labelled with camera lines; without them the output is v1's:
+  camera_status   ok | missing (the camera step has no file for the frame: labelled from the LiDAR alone)
+  camera_outcome  int8 [400, 320] on the lane grid: 0 agree, 1 added (camera paint the LiDAR could not decide),
+                  2 conflict (camera paint on clear asphalt: ignored), -1 no camera line
 KITTI-360 has no lane ground truth, so the teacher gets QA images, not an audit.
 """
 from __future__ import annotations
@@ -21,9 +25,10 @@ import numpy as np
 
 from ...datasets.lane_inputs import LANE_GRID
 from ...geometry.bev_grid import BEVGrid
-from ...geometry.ground import GroundConfig
+from ...geometry.ground import GroundConfig, plane_z
 from ...geometry.transforms import invert_rigid, transform_points
 from ..road.trajectory import future_path, path_positions
+from .camera import camera_counts, draw_lines, fuse, lift_lines, outcome_on_grid, sample_on
 from .config import LaneConfig
 from .edges import EdgeRaster
 from .ego_lane import PAINT, ego_lane
@@ -91,7 +96,23 @@ class LaneTeacher:
             self._cache[frame] = r
         return self._cache[frame]
 
-    def label_frame(self, frame: int) -> dict:
+    def _camera(self, frame: int, lines: dict, edge_raster: EdgeRaster, fine: BEVGrid) -> dict:
+        """The frame's camera lines on the fine raster (camera.py): band, score, the lifted polylines, and the camera
+        visibility of the current scan (M_C, from the car to the raster's far end) sampled on the fine raster."""
+        from ...datasets.bev_inputs import BEVInputConfig, bev_inputs
+        cfg = self.cfg
+        vis_grid = BEVGrid(0.0, fine.x_max, self.grid.y_min, self.grid.y_max, self.grid.res)
+        visible = bev_inputs(self.seq.points(frame), self.seq.camera, vis_grid, BEVInputConfig(ground=self.ground))["M_C"]
+        z0 = float(plane_z(self.ground.plane, 0.0, 0.0))
+        segments = lift_lines(lines["lines"], lines["scores"], self.seq.camera, edge_raster.height(cfg.camera_ground_sigma),
+                              edge_raster.g, visible, vis_grid, fine, cfg, z0)
+        band, score = draw_lines(segments, fine, cfg.camera_line_width)
+        return {"band": band, "score": score, "segments": segments, "lines": len(lines["lines"]),
+                "visible_fine": sample_on(visible, vis_grid, fine)}
+
+    def label_frame(self, frame: int, camera_lines: dict | None = None) -> dict:
+        """The frame's lane targets (module docstring). camera_lines: the frame's camera lines (camera.read_lines),
+        fused with the LiDAR paint (lane teacher v2); None: the LiDAR alone (v1)."""
         cfg, lane = self.cfg, self.lane_grid
         frame = int(frame)
         nbrs = self.neighbours(frame)
@@ -111,13 +132,27 @@ class LaneTeacher:
                   "status": "ok", "ego_status": "no_lines", "neighbours": len(nbrs),
                   "contrast": raster.mean(), "paint_fine": np.zeros(fine.shape, bool),
                   "uncertain_fine": np.zeros(fine.shape, bool)}
+        if camera_lines is not None:
+            result["camera_status"] = "ok"
         if not counts.any():
             result["status"], result["ego_status"] = "no_surface", "no_lines"
             return result
         seen = observed(counts, fine, cfg.coverage_radius)
         paint, uncertain = detect_paint(*paint_evidence(raster.sums(), counts, cfg), cfg)
-        heat = paint_heatmap(paint, uncertain, on_grid(seen, fine, lane), fine, lane, cfg)
-        two_theta, coherence = line_orientation(paint, fine.res, cfg)
+        fused_paint, extra = paint, {}
+        if camera_lines is not None:
+            cam = self._camera(frame, camera_lines, edge_raster, fine)
+            fused = fuse(paint, uncertain, seen, cam["band"], fine, cfg)
+            fused_paint = paint | fused["added"]
+            uncertain = uncertain & ~fused["added"]                    # faint paint the camera confirms is paint
+            extra = dict(added=fused["added"], added_score=cam["score"], conflict=fused["conflict"])
+            result.update(camera_outcome=outcome_on_grid(fused, fine, lane), camera_segments=cam["segments"],
+                          camera_added_fine=fused["added"], camera_conflict_fine=fused["conflict"],
+                          camera_counts={"camera_lines": cam["lines"],
+                                         **camera_counts(paint, cam["band"], fused, cam["visible_fine"], fine,
+                                                         self.grid, cfg)})
+        heat = paint_heatmap(paint, uncertain, on_grid(seen, fine, lane), fine, lane, cfg, **extra)
+        two_theta, coherence = line_orientation(fused_paint, fine.res, cfg)
         result.update(paint=heat, direction=paint_direction(two_theta, coherence, heat, fine, lane, cfg),
                       paint_fine=paint, uncertain_fine=uncertain)
         path = path_around(frame, self.path_frames, self.path_positions, self.seq.T_world_lidar(frame),
@@ -125,7 +160,7 @@ class LaneTeacher:
         if not len(path):
             result["ego_status"] = "no_path"
             return result
-        boundary = paint & (coherence > cfg.min_coherence)
+        boundary = fused_paint & (coherence > cfg.min_coherence)
         result["ego_lane"], result["slices"] = ego_lane(path, boundary, two_theta, seen, fine, self.grid, cfg,
                                                         *edge_raster.edges(cfg), edge_raster.g)
         result["ego_status"] = "ok" if np.isfinite(result["ego_lane"]).any() else "no_lines"
@@ -133,16 +168,22 @@ class LaneTeacher:
 
 
 def save_result(path, result: dict) -> None:
+    """The frame's npz (module docstring); the camera keys only for a frame labelled with camera lines."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
+    camera = {}
+    if "camera_status" in result:
+        camera["camera_status"] = np.array(result["camera_status"])
+    if "camera_outcome" in result:
+        camera["camera_outcome"] = result["camera_outcome"].astype(np.int8)
     np.savez_compressed(path, paint=result["paint"].astype(np.float16),
                         direction=result["direction"].astype(np.float16),
                         ego_lane=result["ego_lane"].astype(np.float16), slices=result["slices"].astype(np.float32),
-                        status=np.array(result["status"]), ego_status=np.array(result["ego_status"]))
+                        status=np.array(result["status"]), ego_status=np.array(result["ego_status"]), **camera)
 
 
 def load_result(path) -> dict:
     with np.load(path) as f:
-        return {k: (str(f[k]) if k in ("status", "ego_status") else f[k]) for k in f.files}
+        return {k: (str(f[k]) if k in ("status", "ego_status", "camera_status") else f[k]) for k in f.files}
 
 
 def frame_stats(result: dict) -> dict:
@@ -157,4 +198,6 @@ def frame_stats(result: dict) -> dict:
             "paint": round(float((np.nan_to_num(result["paint"]) > 0.5).sum() / max(known.sum(), 1)), 4),
             "ego_cells": int((np.nan_to_num(result["ego_lane"]) > 0.5).sum()),
             "slices_with_lane": round(float(lane.mean()), 4) if len(slices) else 0.0,
-            "lane_both_paint": round(float(both_paint.mean()), 4) if both_paint.size else 0.0}
+            "lane_both_paint": round(float(both_paint.mean()), 4) if both_paint.size else 0.0,
+            **({"camera_status": result["camera_status"]} if "camera_status" in result else {}),
+            **result.get("camera_counts", {})}

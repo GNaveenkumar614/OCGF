@@ -59,6 +59,15 @@ class LaneConfig:
     min_lane_length: float = 5.0           # m of path: a shorter ego-lane stretch is dropped (the ends of a crossing
                                            # marking made a 1 m "lane" on drive 0000, frame 7403)
     outside_margin: float = 1.5            # m beyond each boundary labelled "not ego lane"
+    # camera lines (lane teacher v2, camera.py): used only for frames whose camera lines are given
+    camera_line_width: float = 0.15        # m: a camera line is drawn this wide (the model gives centre lines; a lane
+                                           # line is 0.10-0.30 m wide)
+    camera_densify_px: float = 1.0         # px between the image points a camera line is lifted at
+    camera_join: float = 4.0               # m: lifted points farther apart are not joined (one image row spans about
+                                           # 2 m of road at 50 m, 3 m at 60 m)
+    camera_ground_sigma: float = 0.5       # m: smoothing of the accumulated ground height the lines are lifted to
+    camera_tolerance: float = 0.1          # m: camera paint this close to LiDAR paint agrees with it
+    camera_min_score: float = 0.0          # camera lines with a lower existence score are left out
 
     @classmethod
     def from_dict(cls, values: dict | None) -> "LaneConfig":
