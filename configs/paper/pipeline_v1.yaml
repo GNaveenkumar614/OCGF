@@ -129,3 +129,16 @@ lanes:
   config: l1_lanes_frozen
   split: configs/splits/kitti_raw_0042_lanes_v1.json
   init_from: e0_concat
+  teacher_config: configs/teachers/lane_v2.yaml   # lane teacher v2 (2026-12-12); without camera lines its output is v1's
+  track_yaw_deg: null  # KITTI raw heading correction; null: the drive's entry in
+                       # configs/data_sources/kitti_raw_pose_corrections.yaml (0042: +0.5), else 0. A new drive: estimate
+                       # it first (scripts/estimate_track_yaw.py or notebook 10) and commit it to that file
+  camera: true         # lane teacher v2: UFLD v2 CurveLanes lane lines on every frame (GPU), fused with the LiDAR paint.
+                       # false: the LiDAR alone (v1 labels, with the heading correction)
+  ufld_url: https://github.com/cfzd/Ultra-Fast-Lane-Detection-v2.git   # UFLD v2 code (MIT), cloned by the lanes/ufld job
+  ufld_commit: c903880678454dfd9b55a63022368db05c00bc6d                # pinned: master as of 2026-12-12
+  ufld_repo: inputs/weights/ufld_v2/code                               # where the code is cloned (under <root>/<name>/)
+  ufld_weights: inputs/weights/ufld_v2/curvelanes_res34.pth            # the CurveLanes ResNet-34 checkpoint, placed by
+                                                                       # hand (the UFLD v2 README's Google Drive link)
+  ufld_weights_sha256: null    # fill in to pin it; null: the hash is recorded at first use
+  ufld_config: curvelanes_res34

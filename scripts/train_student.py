@@ -31,6 +31,10 @@ labels; road labels are optional there (without them the records carry no road t
 KITTI raw drives (--kitti-raw, read in place, OXTS poses) train the lane path only (lanes_only_training, no objects;
 decided 2026-11-28): the free-space model never trains on KITTI raw. A split given as a rule (kitti_raw_0042_lanes_v1)
 is resolved on the drive's frame index; the frames and their sha256 go to train.log and manifest.json.
+Lane labels come in versions (v1 LiDAR only; with the KITTI raw heading correction; lane teacher v2 with camera lines),
+and runs trained on different versions share a folder name. So when --lane-labels holds more than one lane-label output
+for a drive, the run stops and names them: pass the folder of the one to use. train.log and the manifest record the
+source folder and what its teacher was made with (lane_teacher_summary).
 """
 import argparse
 import json
@@ -88,7 +92,27 @@ def find_lane_dir(root: Path, sequence: str) -> Path:
             + (f" (lane teacher outputs attached: {', '.join(others)})" if others else " (no lane teacher output is "
                "attached)") + ": run notebook 10 on this drive (SOURCE = 'kitti360' for a KITTI-360 drive, "
             "'kitti_raw' for a KITTI raw one) and attach its output; each drive trains on its own labels only")
+    if len(found) > 1:
+        listed = "; ".join(f"{p} ({lane_teacher_summary(p)['teacher']})" for p in found)
+        raise FileNotFoundError(
+            f"{len(found)} lane-label outputs for {sequence} under {root}: {listed}. Runs trained on different labels "
+            f"share a folder name, so pick one: pass the folder that holds its {sequence}/ as --lane-labels "
+            "(notebook 07: LANE_LABELS)")
     return found[0]
+
+
+def lane_teacher_summary(lane_dir: Path) -> dict:
+    """What a lane-label folder was made with, from its manifest: the teacher version (v2 when camera lines were fused,
+    else v1), the camera model, the KITTI raw heading correction, the code commit and the creation time."""
+    try:
+        m = json.loads((Path(lane_dir) / "manifest.json").read_text())
+    except (OSError, ValueError):
+        m = {}
+    cam = m.get("camera_lines") or {}
+    return {"source": str(lane_dir), "teacher": "v2, camera lines fused" if cam else "v1, LiDAR only",
+            "camera_model": " ".join(str(cam[k]) for k in ("model", "trained_on", "config") if cam.get(k)) or None,
+            "camera_weights_sha256": cam.get("weights_sha256"), "track_yaw_deg": m.get("track_yaw_deg"),
+            "code": (m.get("code") or {}).get("commit"), "created_utc": m.get("created_utc"), "frames": m.get("frames")}
 
 
 def lane_frames(lane_dir: Path) -> np.ndarray:
@@ -287,14 +311,18 @@ def main(argv=None):
         if res.model.lanes:
             lane_dir = lane_dirs[seq.sequence]                # found before staging and records: fails fast
             have = [f for f in needed if (lane_dir / f"{f:010d}.npz").exists()]
+            summary = lane_teacher_summary(lane_dir)
             log(f"{seq.sequence}: lane labels from {lane_dir} for {len(have)} of {len(needed)} frames "
                 f"(the others get all-ignored lane targets)")
+            log(f"{seq.sequence}: lane teacher {summary['teacher']}"
+                + (f" ({summary['camera_model']})" if summary["camera_model"] else "")
+                + f", heading correction {summary['track_yaw_deg']}, code {summary['code']}, made {summary['created_utc']}")
             if args.stage_dir:
                 dst = args.stage_dir / "lane_labels" / seq.sequence
                 parallel_copy([(lane_dir / f"{f:010d}.npz", dst / f"{f:010d}.npz") for f in have], args.threads, log,
                               every=500)
                 lane_dir = dst
-            lane_files[seq.sequence] = str(lane_dir)
+            lane_files[seq.sequence] = {**summary, "read_from": str(lane_dir)}   # the source, and the staged copy read
         plane = res.inputs.ground.plane
         model_objects = objects if res.model.objects else None
         for part, sets in (("train", train_sets), ("val", val_sets)):

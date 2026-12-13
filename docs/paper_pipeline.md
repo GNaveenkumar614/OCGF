@@ -1,6 +1,6 @@
 # Running the paper pipeline on an external GPU machine
 
-This guide covers the final paper run on one machine: data download, data-prep, teachers, training, evaluation, figures, tables and the demo video. Everything is driven by `scripts/paper_pipeline.py` and configured in `configs/paper/pipeline_v1.yaml`.
+This guide covers the final paper run on one machine: data download, data-prep, teachers, training, evaluation, figures, tables and the demo video. Everything is driven by `scripts/paper_pipeline.py` and configured in `configs/paper/pipeline_v1.yaml`. The lane path is optional (`lanes.enabled`, off by default); on this branch it builds its labels with lane teacher v2, which fuses camera lane lines from UFLD v2 (CurveLanes weights) with the LiDAR paint.
 
 The run can stop at any point: a crash, a reboot, a pre-empted spot instance or Ctrl-C. Running the same command again continues where it stopped. Training resumes from checkpoints taken inside epochs. The teachers and the ground-truth builder continue from the last finished frame.
 
@@ -22,11 +22,12 @@ The KITTI-360 data is licensed CC BY-NC-SA 3.0, for non-commercial use only:
 
 ```bash
 git clone https://github.com/GNaveenkumar614/OCGF.git && cd OCGF
-git checkout paper/h3-robustness        # or the tag/commit chosen for the final run
+git checkout lanes/v2-camera-teacher    # lane teacher v2; or the paper branch it is merged into, or the tag/commit
+                                        # chosen for the final run
 python -m venv .venv && source .venv/bin/activate
 pip install torch torchvision           # the CUDA build matching the machine's driver: see pytorch.org
-pip install -e ".[torch,viz,tools,dev]"
-python -m pytest -q                     # about 2 minutes; everything must pass
+pip install -e ".[torch,viz,tools,dev]" # add ,lanes with lanes.enabled: the packages the UFLD v2 code needs
+python -m pytest -q                     # about 5 minutes; everything must pass
 ```
 
 Choose the pipeline root. Everything goes to `$ROOT/paper_v1/`:
@@ -99,9 +100,26 @@ Pin the checkpoint: put the hash into `data.mtrans_checkpoint_sha256` in `config
 
 The `weights` job also fetches the DINOv2 (ViT-S and ViT-g) and Faster R-CNN weights into the torch cache at the start, so a missing weight fails in minutes rather than hours into the run.
 
-### 3.4 KITTI raw drive 0042 (only with `lanes.enabled: true`)
+### 3.4 The lane path (only with `lanes.enabled: true`)
 
-Download `2011_10_03_drive_0042_sync` and the `2011_10_03` calibration files from the official KITTI raw page. Unpack them into `$ROOT/paper_v1/inputs/kitti_raw/`.
+**KITTI raw drive 0042.** Download `2011_10_03_drive_0042_sync` and the `2011_10_03` calibration files (`calib_cam_to_cam.txt`, `calib_velo_to_cam.txt`, `calib_imu_to_velo.txt`) from the official KITTI raw page. Unpack them into `$ROOT/paper_v1/inputs/kitti_raw/`.
+
+**UFLD v2 for lane teacher v2** (`lanes.camera: true`, the default):
+
+- *Code:* nothing to do. The `lanes/ufld` job clones https://github.com/cfzd/Ultra-Fast-Lane-Detection-v2 (MIT) at the pinned commit `lanes.ufld_commit` into `inputs/weights/ufld_v2/code/`. It needs the `lanes` install extra (section 2).
+- *Checkpoint:* place it by hand. Download `curvelanes_res34.pth` (CurveLanes, ResNet-34) from the Google Drive link in the UFLD v2 README, then:
+
+```bash
+mkdir -p $ROOT/paper_v1/inputs/weights/ufld_v2
+cp curvelanes_res34.pth $ROOT/paper_v1/inputs/weights/ufld_v2/
+sha256sum $ROOT/paper_v1/inputs/weights/ufld_v2/curvelanes_res34.pth
+```
+
+Pin the hash in `lanes.ufld_weights_sha256`, as for MTrans. The `lanes/ufld` job also loads the model once, so a missing file or package fails in minutes.
+
+The camera model was trained on CurveLanes' human lane annotations (another domain). Those labels enter the lane path only; the paper's list of where human labels enter says so.
+
+**Heading correction.** The lane teacher stacks KITTI raw scans with OXTS poses, which carry a heading error per drive. Its correction is read from `configs/data_sources/kitti_raw_pose_corrections.yaml` (0042: +0.5°, estimated from the LiDAR alone). For another drive, estimate it first with `scripts/estimate_track_yaw.py` (or notebook 10), and commit the value to that file before the run.
 
 ## 4. Configure the run
 
@@ -124,6 +142,11 @@ Everything is set in `configs/paper/pipeline_v1.yaml`; each entry carries a comm
   - `perturbation_set` points to `configs/eval/e5_h3_v1.yaml` (initial phase: `rings=4` and `blur=3`; switch `rings=2` and `patches=4` on there);
   - `e5_runs` lists the runs evaluated under those perturbations.
 - **`gates`:** the four human checks (section 6). Setting one to `false` skips it.
+- **`lanes`** (optional, `enabled: false`):
+  - `teacher_config`: `configs/teachers/lane_v2.yaml`;
+  - `camera: true` builds lane teacher v2 (camera lines fused); `false` gives the LiDAR-only labels;
+  - `track_yaw_deg: null` takes the heading correction from the corrections file;
+  - `ufld_commit`, `ufld_weights` and `ufld_weights_sha256` pin the camera model.
 
 The pipeline pins the git commit it first runs with, and refuses a working tree with uncommitted changes. So commit every config change, and push it, so the commit exists on GitHub. A later run on a newer commit needs `--allow-commit-change`; each switch is recorded in `$ROOT/paper_v1/state/state.json`.
 
@@ -149,6 +172,7 @@ The jobs, in order:
 | train | every enabled run × seed | `07_runs/paper_<config>_s<seed>/` |
 | eval | val: clean, E5 for `e5_runs`, post-hoc for `e1_posthoc`; after `freeze`, the same on test | `08_eval/<run>_s<seed>/<part>/<clean\|rings4\|blur3>/` |
 | report | aggregation over seeds, figures and LaTeX tables, demo video | `09_aggregate/`, `10_figures/`, `11_demo/` |
+| lanes (optional) | `lanes/ufld` (code and checkpoint), `lanes/camera` (UFLD lane lines on every frame, GPU), `lanes/teacher` (lane teacher v2), `lanes/train` (lane-only, from `e0_concat` seed 0, after the `epochs` gate), `lanes/demo` (val frames of 0042) | `05_lane_camera/`, `05_lane_labels/`, `07_runs/paper_l1_lanes_frozen_raw0042_s0/`, `11_demo/` |
 
 Each job writes `logs/<job>.log`. While it runs, `status` in a second shell shows every stage's progress and the jobs that are ready, waiting at a gate or failed:
 
@@ -185,6 +209,8 @@ All four take `python scripts/paper_pipeline.py --root $ROOT` first, for example
 | `10_figures/figures/*.pdf` | risk–coverage, reliability, robustness, gate weight by Q bin, distance bands, qualitative BEV panels (frames chosen by the rule written in `10_figures/manifest.json`) |
 | `10_figures/tables/*.tex` | dataset, main results, H3, regions, ablations (ORACLE rows marked) |
 | `11_demo/<run>/demo.gif` (and `.mp4`) | the demo on the first test drive |
+| `05_lane_labels/<drive>/manifest.json`, `qa/` | lanes: the lane teacher's camera shares and QA figures. In the shares, conflict includes the gaps of dashed lines, so it is not an error rate. In the figures, blue marks camera paint the LiDAR could not decide, red camera paint on clear asphalt |
+| `11_demo/paper_l1_lanes_frozen_raw0042/` | lanes: the lane demo on the val part of drive 0042. No lane ground truth exists, so it is qualitative only |
 | `logs/`, `state/` | every job's log, the pinned commit, the machine, the gate approvals and each job's finish time and command |
 
 To bring the results back, copy `09_aggregate/`, `10_figures/`, `11_demo/`, `logs/` and `state/`. These hold no KITTI-360 data. Leave `inputs/`, `01_prep/`, `05_…`, `06_…` and `07_records/` on the machine: they are data.
@@ -201,3 +227,7 @@ Every number in the paper comes from these files and from the test drives. Start
 | `pinned to commit …` | the code moved on: check out the pinned commit, or pass `--allow-commit-change` (recorded) |
 | `EPOCHS is not set` | approve the `epochs` gate, or set `training.epochs` in the config |
 | a GPU memory warning | under 16 GB per GPU the batch of 4 may not fit; use a larger GPU, since the batch size is part of the fair comparison |
+| `UFLD checkpoint not found` / `sha256 … differs` | section 3.4: place `curvelanes_res34.pth`, and check the hash you pinned |
+| `the UFLD v2 code needs addict` (or another package) | `pip install -e ".[lanes]"` |
+| `could not clone the UFLD v2 code` / `commit … not found` | no internet, or a wrong `lanes.ufld_commit`; the job retries on the next `run` |
+| `several lane-label outputs for …` | `--lane-labels` held more than one lane-label version for the drive. The pipeline writes one into `05_lane_labels/`; remove a stray copy placed there by hand |

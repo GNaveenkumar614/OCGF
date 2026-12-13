@@ -7,6 +7,10 @@
   weights   --mtrans F [--sha256 H] --record R [--dinov2 M ...] [--detector]
                                         check the MTrans teacher (and its hash), fetch the DINOv2 and Faster R-CNN
                                         weights into the torch cache, so a missing weight fails here and not hours later
+  ufld      --url U --commit C --repo D --weights F [--sha256 H] --config N --record R [--no-load]
+                                        lanes (lane teacher v2): clone the UFLD v2 code at the pinned commit (once),
+                                        check the CurveLanes checkpoint (and its hash) and load the model once, so a
+                                        missing file or package fails here and not in the camera step
   delete    --paths A B ...             delete files (a drive's zips once its data-prep is done)
 """
 from __future__ import annotations
@@ -98,6 +102,40 @@ def warm_weights(mtrans: Path, sha256: str | None, record: Path, dinov2: list[st
     write_json(record, out)
 
 
+def prepare_ufld(url: str, commit: str, repo: Path, weights: Path, sha256: str | None, config: str, record: Path,
+                 load: bool = True) -> None:
+    import subprocess
+    repo, weights = Path(repo), Path(weights)
+    git = lambda *a: subprocess.run(["git", "-C", str(repo), *a], capture_output=True, text=True)
+    if not (repo / ".git").exists():
+        repo.parent.mkdir(parents=True, exist_ok=True)
+        done = subprocess.run(["git", "clone", "-q", url, str(repo)], capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(f"could not clone the UFLD v2 code from {url}: {done.stderr.strip()}")
+    if git("checkout", "-q", commit).returncode:
+        git("fetch", "-q", "origin")
+        if git("checkout", "-q", commit).returncode:
+            sys.exit(f"{repo}: commit {commit} not found (lanes.ufld_commit)")
+    head = git("rev-parse", "HEAD").stdout.strip()
+    if not weights.exists():
+        sys.exit(f"UFLD checkpoint not found: {weights}. Download {config}.pth from the UFLD v2 README's Google Drive "
+                 f"link and place it there (lanes.ufld_weights)")
+    digest = sha256_file(weights)
+    if sha256 and digest != sha256:
+        sys.exit(f"{weights}: sha256 {digest} differs from the pinned {sha256} (lanes.ufld_weights_sha256)")
+    print(f"UFLD v2 code {repo} at {head}; checkpoint {weights}: sha256 {digest}"
+          + (" (matches the pin)" if sha256 else " (not pinned yet)"), flush=True)
+    if load:
+        try:
+            from ..teachers.lane.ufld import LaneDetector
+            LaneDetector(repo, weights, config, "cpu")
+        except ModuleNotFoundError as err:
+            sys.exit(f"the UFLD v2 code needs {err.name}: pip install -e \".[lanes]\"")
+        print(f"UFLD v2 {config}: the model loads", flush=True)
+    write_json(record, {"repo": str(repo), "commit": head, "weights": str(weights), "sha256": digest,
+                        "pinned": bool(sha256), "config": config, "loaded": load})
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="task", required=True)
@@ -114,6 +152,15 @@ def main(argv=None):
     w.add_argument("--record", type=Path, required=True)
     w.add_argument("--dinov2", nargs="*", default=[])
     w.add_argument("--detector", action="store_true")
+    u = sub.add_parser("ufld")
+    u.add_argument("--url", required=True)
+    u.add_argument("--commit", required=True)
+    u.add_argument("--repo", type=Path, required=True)
+    u.add_argument("--weights", type=Path, required=True)
+    u.add_argument("--sha256")
+    u.add_argument("--config", default="curvelanes_res34")
+    u.add_argument("--record", type=Path, required=True)
+    u.add_argument("--no-load", action="store_true", help="skip loading the model (tests)")
     x = sub.add_parser("delete")
     x.add_argument("--paths", type=Path, nargs="+", required=True)
     args = p.parse_args(argv)
@@ -130,6 +177,9 @@ def main(argv=None):
                      f"data_2d_semantics) in {args.dir} and run again.")
     elif args.task == "weights":
         warm_weights(args.mtrans, args.sha256, args.record, args.dinov2, args.detector)
+    elif args.task == "ufld":
+        prepare_ufld(args.url, args.commit, args.repo, args.weights, args.sha256, args.config, args.record,
+                     load=not args.no_load)
     elif args.task == "delete":
         for path in args.paths:
             if path.exists():

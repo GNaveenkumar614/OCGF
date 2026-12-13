@@ -12,7 +12,9 @@ Order (also the launch order when several jobs are ready):
                                                                                 -> gate freeze
                then the same on test
   report       aggregate per part (09), figures and tables (10), demo videos (11)
-  lanes        (lanes.enabled) lane teacher, lane-only training, lane demo on KITTI raw
+  lanes        (lanes.enabled) lane teacher v2 on KITTI raw: UFLD code and weights (lanes/ufld), camera lines
+               (lanes/camera, GPU), the lane teacher with them fused (lanes/teacher); lane-only training, lane demo.
+               lanes.camera false: the lane teacher on the LiDAR alone
 Object jobs appear only if an enabled run needs that object source; the teacher-quality report needs the detector's.
 """
 from __future__ import annotations
@@ -344,9 +346,32 @@ def build(cfg: PipelineConfig, layout: Layout, state: State, workers: int = 4) -
         ln = cfg.raw["lanes"]
         drive, lcfg = ln["drive"], ln["config"]
         tag = f"raw{drive.split('_')[-2]}"
-        add(Job("lanes/teacher", "lanes", "cpu",
-                [PY, script("run_lane_teacher.py"), "--kitti-raw", str(layout.kitti_raw), "--sequence", drive, "--out",
-                 str(layout.lane_labels), "--all-frames", "--qa", "6"], (), needs(layout.lane_labels / drive)))
+        teacher_cmd = [PY, script("run_lane_teacher.py"), "--kitti-raw", str(layout.kitti_raw), "--sequence", drive,
+                       "--out", str(layout.lane_labels), "--all-frames", "--qa", "6",
+                       "--config", str(cfg.repo_path(ln.get("teacher_config", "configs/teachers/lane_v2.yaml")))]
+        if ln.get("track_yaw_deg") is not None:
+            teacher_cmd += ["--track-yaw-deg", str(ln["track_yaw_deg"])]
+        teacher_deps = ()
+        if ln.get("camera", True):                     # lane teacher v2: UFLD v2 CurveLanes lines, fused per cell
+            ufld = layout.base / ln["ufld_repo"]
+            weights = layout.base / ln["ufld_weights"]
+            ufld_cmd = [PY, "-m", "ocgf.pipeline.tasks", "ufld", "--url", ln["ufld_url"], "--commit",
+                        ln["ufld_commit"], "--repo", str(ufld), "--weights", str(weights), "--config",
+                        ln.get("ufld_config", "curvelanes_res34"), "--record", str(layout.state_dir / "ufld.json")]
+            if ln.get("ufld_weights_sha256"):
+                ufld_cmd += ["--sha256", ln["ufld_weights_sha256"]]
+            add(Job("lanes/ufld", "lanes", "net", ufld_cmd, check=needs(layout.state_dir / "ufld.json"),
+                    note="clones the UFLD v2 code at its pinned commit, checks the CurveLanes checkpoint, loads it"))
+            add(Job("lanes/camera", "lanes", "gpu",
+                    [PY, script("run_lane_camera.py"), "--kitti-raw", str(layout.kitti_raw), "--sequence", drive,
+                     "--ufld-repo", str(ufld), "--weights", str(weights), "--config",
+                     ln.get("ufld_config", "curvelanes_res34"), "--out", str(layout.lane_camera), "--threads", W],
+                    ("lanes/ufld",), needs(layout.lane_camera / drive / "manifest.json"),
+                    note="lane lines on every usable frame (resumes: frames already written are kept)"))
+            teacher_cmd += ["--camera-lines", str(layout.lane_camera)]
+            teacher_deps = ("lanes/camera",)
+        add(Job("lanes/teacher", "lanes", "cpu", teacher_cmd, teacher_deps,
+                needs(layout.lane_labels / drive / "manifest.json")))
         init = next((r for r in runs if r.config == ln.get("init_from", "e0_concat")), None)
         lane_res = resolve(load_config(REPO / "configs" / "student" / f"{lcfg}.yaml"))
         out = layout.runs / f"{run_name(lcfg)}_{tag}_s0"

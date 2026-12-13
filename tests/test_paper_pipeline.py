@@ -111,6 +111,66 @@ def test_optional_runs_and_modes_add_or_drop_their_jobs(tmp_path):
     assert "oracle/2013_05_28_drive_0000_sync" in t.deps
 
 
+def test_lanes_on_build_lane_teacher_v2_from_ufld_camera_lines(tmp_path):
+    """lanes.enabled: the UFLD code and weights are prepared once, the camera step runs on the GPU, and the lane teacher
+    fuses its lines with the v2 config; with lanes.camera false the teacher runs on the LiDAR alone. A given heading
+    correction reaches the teacher; none given leaves it to the corrections file."""
+    r = raw()
+    r["lanes"]["enabled"] = True
+    cfg, layout, _, jobs, _ = graph(tmp_path, r, approve_epochs=30)
+    drive = r["lanes"]["drive"]
+    ufld, cam, teacher = jobs["lanes/ufld"], jobs["lanes/camera"], jobs["lanes/teacher"]
+    assert ufld.resource == "net" and r["lanes"]["ufld_commit"] in ufld.cmd and "--sha256" not in ufld.cmd
+    assert cam.resource == "gpu" and cam.deps == ("lanes/ufld",) and "run_lane_camera.py" in cam.cmd[1]
+    assert cam.cmd[cam.cmd.index("--out") + 1] == str(layout.lane_camera)
+    assert teacher.deps == ("lanes/camera",)
+    assert teacher.cmd[teacher.cmd.index("--camera-lines") + 1] == str(layout.lane_camera)
+    assert teacher.cmd[teacher.cmd.index("--config") + 1].endswith("lane_v2.yaml") and "--track-yaw-deg" not in teacher.cmd
+    assert teacher.check() is not None                     # done only once its manifest is written, not its folder
+    (layout.lane_labels / drive).mkdir(parents=True)
+    assert teacher.check() is not None
+    (layout.lane_labels / drive / "manifest.json").write_text("{}")
+    assert teacher.check() is None
+    train = jobs["lanes/train"]
+    assert "lanes/teacher" in train.deps and train.cmd[train.cmd.index("--lane-labels") + 1] == str(layout.lane_labels)
+    r["lanes"].update(camera=False, track_yaw_deg=0.4, ufld_weights_sha256="ab" * 32)
+    _, _, _, jobs, _ = graph(tmp_path, r, approve_epochs=30)
+    assert "lanes/ufld" not in jobs and "lanes/camera" not in jobs and jobs["lanes/teacher"].deps == ()
+    t = jobs["lanes/teacher"].cmd
+    assert "--camera-lines" not in t and t[t.index("--track-yaw-deg") + 1] == "0.4"
+    r["lanes"]["camera"] = True
+    _, _, _, jobs, _ = graph(tmp_path, r, approve_epochs=30)
+    assert jobs["lanes/ufld"].cmd[jobs["lanes/ufld"].cmd.index("--sha256") + 1] == "ab" * 32
+
+
+def test_the_ufld_task_clones_the_pinned_commit_and_checks_the_checkpoint(tmp_path):
+    import subprocess
+    from ocgf.pipeline.tasks import main as task
+    src = tmp_path / "ufld_src"                          # a stand-in for the UFLD v2 repository
+    src.mkdir()
+    git = lambda *a: subprocess.run(["git", "-C", str(src), *a], check=True, capture_output=True, text=True)
+    git("init", "-q")
+    (src / "README.md").write_text("ufld")
+    git("add", "README.md")
+    git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one")
+    commit = git("rev-parse", "HEAD").stdout.strip()
+    repo, weights, record = tmp_path / "w" / "code", tmp_path / "w" / "curvelanes_res34.pth", tmp_path / "ufld.json"
+    args = ["ufld", "--url", str(src), "--commit", commit, "--repo", str(repo), "--weights", str(weights),
+            "--record", str(record), "--no-load"]
+    with pytest.raises(SystemExit, match="UFLD checkpoint not found"):
+        task(args)
+    assert (repo / "README.md").exists() and not record.exists()          # cloned, then stopped at the checkpoint
+    weights.write_bytes(b"weights")
+    with pytest.raises(SystemExit, match="differs from the pinned"):
+        task(args + ["--sha256", "0" * 64])
+    task(args)
+    rec = json.loads(record.read_text())
+    assert rec["commit"] == commit and len(rec["sha256"]) == 64 and rec["pinned"] is False and rec["loaded"] is False
+    with pytest.raises(SystemExit, match="not found"):
+        task(["ufld", "--url", str(src), "--commit", "f" * 40, "--repo", str(repo), "--weights", str(weights),
+              "--record", str(record), "--no-load"])
+
+
 def fake_job(name, path, deps=(), fail=False, resource="cpu"):
     code = ("import sys; sys.exit(3)" if fail else f"from pathlib import Path; Path({str(path)!r}).write_text('ok')")
     return Job(name, "test", resource, [sys.executable, "-c", code], tuple(deps),

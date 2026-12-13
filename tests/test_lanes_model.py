@@ -177,3 +177,33 @@ def test_missing_lane_labels_name_the_lane_outputs_that_are_attached(tmp_path):
     ok.mkdir()
     (ok / "manifest.json").write_text(json.dumps({"teacher": "lane", "sequence": ok.name}))
     assert train_student.find_lane_dir(tmp_path / "input", "2013_05_28_drive_0000_sync") == ok
+
+
+def test_several_lane_label_versions_for_a_drive_are_never_guessed_between(tmp_path):
+    """v1, -v2 and -v3 lane labels share the manifest kind, and runs on them share a folder name: with two attached
+    the run stops and names both with their teacher version; the folder of one picks it; the summary says what each
+    was made with."""
+    import json
+    import sys
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    import train_student
+    drive = "2011_10_03_drive_0042_sync"
+    v1 = tmp_path / "input" / "ocgf-lane-labels-0042-v1" / "lane_labels" / drive
+    v3 = tmp_path / "input" / "ocgf-lane-labels-0042-v3" / "lane_labels" / drive
+    for d in (v1, v3):
+        d.mkdir(parents=True)
+    (v1 / "manifest.json").write_text(json.dumps({"teacher": "lane", "sequence": drive, "frames": 1170}))
+    (v3 / "manifest.json").write_text(json.dumps({
+        "teacher": "lane", "sequence": drive, "frames": 1170, "track_yaw_deg": 0.5, "code": {"commit": "6e65c38"},
+        "created_utc": "2026-12-12T10:00:00+00:00",
+        "camera_lines": {"model": "UFLD v2", "trained_on": "CurveLanes", "config": "curvelanes_res34",
+                         "weights_sha256": "ab" * 32}}))
+    with pytest.raises(FileNotFoundError, match=r"2 lane-label outputs.*v1, LiDAR only.*v2, camera lines fused.*LANE_LABELS"):
+        train_student.find_lane_dir(tmp_path / "input", drive)
+    assert train_student.find_lane_dir(v3.parent, drive) == v3
+    s1, s3 = train_student.lane_teacher_summary(v1), train_student.lane_teacher_summary(v3)
+    assert s1["teacher"] == "v1, LiDAR only" and s1["camera_model"] is None and s1["track_yaw_deg"] is None
+    assert s3["teacher"] == "v2, camera lines fused" and s3["camera_model"] == "UFLD v2 CurveLanes curvelanes_res34"
+    assert s3["track_yaw_deg"] == 0.5 and s3["code"] == "6e65c38" and s3["source"] == str(v3)
+    assert train_student.lane_teacher_summary(tmp_path / "missing")["teacher"] == "v1, LiDAR only"   # no manifest

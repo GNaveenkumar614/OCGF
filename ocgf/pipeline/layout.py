@@ -7,6 +7,7 @@
   inputs/kitti360/packages/*.zip        official small packages, placed by hand (unpacked beside them)
   inputs/kitti360/zips/*.zip            downloaded scan and image_00 zips (zips: download)
   inputs/weights/mtrans_v1/last.pt      the MTrans teacher of record
+  inputs/weights/ufld_v2/               lanes: UFLD v2 code (cloned) and its CurveLanes checkpoint (placed by hand)
   inputs/kitti_raw/                     KITTI raw drive 0042 (lanes only)
   scratch/                              temporary (data-prep scratch, MTrans point cache)
   01_prep/<sequence>/                   data-prep output: scans and image shards, frame index, report
@@ -14,7 +15,8 @@
   04_objects/{detector,oracle2d,oracle3d}/<sequence>.jsonl (+ .manifest.json)   MTrans and oracle object files
   04_teacher_quality/<sequence>.json    G4 report
   05_road_labels/<sequence>/<frame>.npz road teacher
-  05_lane_labels/<drive>/               lane teacher (KITTI raw, lanes only)
+  05_lane_camera/<drive>/<frame>.json   lane teacher v2's camera lines (UFLD v2 CurveLanes; lanes only)
+  05_lane_labels/<drive>/               lane teacher (KITTI raw, lanes only; v2: the camera lines fused)
   06_eval_gt/<sequence>/<frame>.npz     evaluation ground truth
   07_records/<records key>/<sequence>/  BEV records, shared by runs with the same inputs and targets
   07_runs/paper_<config>_s<seed>/       training runs (ckpt/last.pt, prev.pt, train.log, manifest.json)
@@ -110,6 +112,10 @@ class Layout:
     @property
     def road_labels(self) -> Path:
         return self.base / "05_road_labels"
+
+    @property
+    def lane_camera(self) -> Path:
+        return self.base / "05_lane_camera"
 
     @property
     def lane_labels(self) -> Path:

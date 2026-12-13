@@ -323,6 +323,10 @@ def test_lane_only_training_runs_on_a_raw_drive_without_road_labels(tmp_path, mo
     m = json.loads((out / "manifest.json").read_text())
     assert m["dataset"] == "kitti_raw" and m["road_labels"] is None and m["frames"] == {DRIVE: {"train": 2, "val": 1}}
     assert m["split_resolved"]["splits"]["val"] == [[93, 109]] and len(m["split_resolved"]["sha256"]) == 64
+    lane = m["lane_labels"][DRIVE]                                    # the source labels and what made them, not only
+    assert lane["source"] == str(labels / DRIVE) and lane["teacher"] == "v1, LiDAR only"   # the staged copy read
+    assert lane["read_from"] == str(tmp_path / "stage" / "lane_labels" / DRIVE) and lane["frames"] == 1  # last call
+    assert "lane teacher v1, LiDAR only" in (out / "train.log").read_text()
     rec_dir = tmp_path / "records" / DRIVE
     assert json.loads((rec_dir / "config.json").read_text())["road_labels"] is None
     rec = load_record(rec_dir / "0000000030.npz")
