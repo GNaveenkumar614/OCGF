@@ -24,6 +24,13 @@ the camera (a drawn camera line) shows any marking in it, and no obstacle stands
 paint sometimes (worn lines, pose blur, shadow), so the two must agree; one alone leaves the slice unknown. Runs of
 no-line slices shorter than no_lane_min_length stay unknown; the others mark their road span as not ego lane (0).
 They never touch a slice that has a lane. The slices array then gets an eighth column, 1 for a no-line slice.
+
+Lane teacher v3a (no_lane_ignore_conflict, 2026-12-31): the camera lines the fusion rejected (drawn on asphalt the
+LiDAR saw clearly without paint) no longer block a slice. On an almost unmarked drive (KITTI-360 0000) the camera lane
+model still drew about three lines per frame, nearly all of them rejected, so v3 labelled almost no road no lane. The
+camera still has to see the road span, its lines where the LiDAR is undecided still block, and faint LiDAR paint
+still blocks. For QA, blocked_counts gives per frame how many slices each condition blocks, and how many it alone
+blocks.
 """
 from __future__ import annotations
 
@@ -143,15 +150,22 @@ def drop_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
     return out
 
 
+BLOCK_REASONS = ("lidar_cover", "camera_view", "lidar_paint", "camera_line", "camera_rejected", "obstacle")
+
+
 def no_line_slices(samples: np.ndarray, found: np.ndarray, kinds: np.ndarray, lidar_paint: np.ndarray,
                    seen: np.ndarray, camera_band: np.ndarray, camera_visible: np.ndarray, fine: BEVGrid,
-                   cfg: LaneConfig, obstacle: np.ndarray | None = None,
-                   edge_grid: BEVGrid | None = None) -> tuple[np.ndarray, np.ndarray]:
+                   cfg: LaneConfig, obstacle: np.ndarray | None = None, edge_grid: BEVGrid | None = None,
+                   camera_rejected: np.ndarray | None = None,
+                   reasons: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(no_line [S] bool, spans [S, 2] m to the left and right) per slice (module docstring). found, kinds: the
-    boundary search's raw result (find_boundaries); lidar_paint: paint or faint paint, camera_band: the drawn camera
-    lines, camera_visible: the camera's view of the ground, seen: LiDAR coverage, all on the fine raster."""
+    boundary search's raw result (find_boundaries); lidar_paint: paint or faint paint, camera_band: the camera lines
+    the fusion kept (agree or added; all drawn lines when camera_rejected is None), camera_rejected: those it rejected
+    (conflict: drawn on asphalt the LiDAR saw without paint), which block too unless cfg.no_lane_ignore_conflict (v3a),
+    camera_visible: the camera's view of the ground, seen: LiDAR coverage, all on the fine raster. reasons: filled with
+    a [S] bool per BLOCK_REASONS entry (QA counts; the rejected lines are listed whether or not they block)."""
     offsets = np.arange(0.0, cfg.max_offset + 1e-9, fine.res / 2)
-    no_line = np.ones(len(samples), bool)
+    why = {k: np.zeros(len(samples), bool) for k in BLOCK_REASONS}
     spans = np.full((len(samples), 2), cfg.max_offset)
     for side, sign in ((0, 1.0), (1, -1.0)):
         edge = np.isin(kinds[:, side], (KERB, OBSTACLE)) & np.isfinite(found[:, side])
@@ -161,24 +175,48 @@ def no_line_slices(samples: np.ndarray, found: np.ndarray, kinds: np.ndarray, li
         py = samples[:, 1, None] + ny[:, None] * offsets[None]
         within = offsets[None] <= spans[:, side, None] + 1e-9
         n = within.sum(1)
-        lidar = (_sample(seen, fine, px, py, False) & within).sum(1)
-        camera = (_sample(camera_visible, fine, px, py, False) & within).sum(1)
-        marked = ((_sample(lidar_paint, fine, px, py, False) | _sample(camera_band, fine, px, py, False))
-                  & within).any(1)
-        no_line &= (lidar >= cfg.no_lane_min_observed * n) & (camera >= cfg.no_lane_min_observed * n) & ~marked
+        cover = lambda mask: (_sample(mask, fine, px, py, False) & within).sum(1)
+        shows = lambda mask: (_sample(mask, fine, px, py, False) & within).any(1)
+        why["lidar_cover"] |= cover(seen) < cfg.no_lane_min_observed * n
+        why["camera_view"] |= cover(camera_visible) < cfg.no_lane_min_observed * n
+        why["lidar_paint"] |= shows(lidar_paint)
+        why["camera_line"] |= shows(camera_band)
+        if camera_rejected is not None:
+            why["camera_rejected"] |= shows(camera_rejected)
     if edge_grid is not None and obstacle is not None:
-        no_line &= ~_sample(obstacle, edge_grid, samples[:, 0], samples[:, 1], False)   # a car stands on the path
+        why["obstacle"] = _sample(obstacle, edge_grid, samples[:, 0], samples[:, 1], False)   # a car on the path
+    blocking = [k for k in BLOCK_REASONS if not (k == "camera_rejected" and cfg.no_lane_ignore_conflict)]
+    no_line = ~np.logical_or.reduce([why[k] for k in blocking])
+    if reasons is not None:
+        reasons.update(why)
     return no_line, spans
+
+
+def blocked_counts(why: dict, no_line: np.ndarray, good: np.ndarray, none: np.ndarray) -> dict:
+    """Per frame, for QA: path slices in all, with a lane, labelled no lane, no-line but in a run shorter than
+    no_lane_min_length, and of the slices without a lane, how many each condition blocks (a slice may fail several)
+    and how many it alone blocks (with only_; a rejected camera line counts here whether or not it blocks)."""
+    free = ~good
+    out = {"slices": int(len(good)), "lane": int(good.sum()), "no_lane": int(none.sum()),
+           "short": int((no_line & free & ~none).sum()), "blocked": int((~no_line & free).sum())}
+    stack = np.array([why[k] for k in BLOCK_REASONS]) if len(good) else np.zeros((len(BLOCK_REASONS), 0), bool)
+    alone = stack.sum(0) == 1
+    for k, row in zip(BLOCK_REASONS, stack):
+        out[k] = int((row & free).sum())
+        out[f"only_{k}"] = int((row & alone & free).sum())
+    return out
 
 
 def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen: np.ndarray, fine: BEVGrid,
              grid: BEVGrid, cfg: LaneConfig, height: np.ndarray | None = None, obstacle: np.ndarray | None = None,
-             edge_grid: BEVGrid | None = None, no_lane: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
+             edge_grid: BEVGrid | None = None, no_lane: dict | None = None,
+             blocked: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(ego [nx, ny] float32 on `grid`: 1 ego lane, 0 not, NaN unknown; slices [S, 7]: x, y, heading, left, right,
     left kind, right kind). boundary: line-like paint on the fine raster; two_theta: its orientation
     (paint.line_orientation); height, obstacle on edge_grid: the road edges (edges.EdgeRaster). no_lane (lane teacher
-    v3): {"lidar_paint", "camera_band", "camera_visible"} on the fine raster: no-line stretches become not ego lane,
-    and slices gets an eighth column (1: a no-line slice)."""
+    v3): {"lidar_paint", "camera_band", "camera_visible"} and optionally "camera_rejected" on the fine raster
+    (no_line_slices): no-line stretches become not ego lane, and slices gets an eighth column (1: a no-line slice).
+    blocked: filled with the frame's slice counts (blocked_counts), when no_lane is given."""
     ego = np.full(grid.shape, np.nan, np.float32)
     samples = resample_path(path, cfg.slice_step, fine)                # the search area reaches beyond the grid
     if not len(samples):
@@ -209,11 +247,14 @@ def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen
     good = np.isfinite(bounds).all(1)
     none, spans = np.zeros(len(samples), bool), np.zeros((len(samples), 2))
     if no_lane is not None:
+        why = {}
         no_line, spans = no_line_slices(samples, raw_found, raw_kinds, no_lane["lidar_paint"], seen,
                                         no_lane["camera_band"], no_lane["camera_visible"], fine, cfg, obstacle,
-                                        edge_grid)
+                                        edge_grid, no_lane.get("camera_rejected"), why)
         none = drop_short_runs(no_line & ~good, int(np.ceil(cfg.no_lane_min_length / cfg.slice_step - 1e-9)))
         slices = np.column_stack([slices, none.astype(np.float64)])
+        if blocked is not None:
+            blocked.update(blocked_counts(why, no_line, good, none))
     if not good.any() and not none.any():
         return ego, slices
     total = np.zeros(grid.shape)

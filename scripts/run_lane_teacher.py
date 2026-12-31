@@ -27,7 +27,12 @@ the part of it with no camera line), and the manifest the pooled shares.
 Lane teacher v3 (--camera-lines with --config configs/teachers/lane_v3.yaml; branch lanes/ego-lane-1): along stretches
 of the path where neither the LiDAR nor the camera sees any line, the road is labelled not ego lane (ego_status
 no_marked_lane when the frame has no lane), so the student learns that an unmarked street has no lane 1. The QA
-figures draw those stretches of the path in red; frames.jsonl and the manifest count them.
+figures draw those stretches of the path in red; frames.jsonl and the manifest count them. With lane_v3a.yaml (v3a,
+option A, 2026-12-31) the camera lines the fusion rejected (drawn on asphalt the LiDAR saw clearly without paint) no
+longer block a no-lane stretch. Both record, per frame and pooled, what blocked the path slices without a lane (LiDAR
+coverage, camera view, LiDAR paint or faint paint, a kept camera line, a rejected camera line, an obstacle on the
+path), and how many slices each condition alone blocked. --qa-frames adds QA figures for chosen frames (e.g. a stretch
+seen in a demo).
 """
 import argparse
 import json
@@ -45,6 +50,7 @@ from ocgf.geometry.ground import ground_surface
 from ocgf.geometry.projection import project
 from ocgf.teachers.lane.camera import read_lines
 from ocgf.teachers.lane.config import LaneConfig
+from ocgf.teachers.lane.ego_lane import BLOCK_REASONS
 from ocgf.teachers.lane.label import LANE_GRID, LaneTeacher, frame_stats, save_result
 from ocgf.utils.provenance import write_manifest
 
@@ -147,6 +153,25 @@ def camera_summary(rows: list) -> dict:
             "camera_cells": cam, "lidar_paint_visible": lid}
 
 
+def blocked_summary(rows: list) -> dict | None:
+    """Lane teacher v3/v3a, pooled over the frames: path slices in all and without a lane; of those without a lane,
+    the shares labelled no lane, no-line but in too short a run, and blocked; the share each condition blocks
+    (blocked_by; a slice may fail several) and the share it alone blocks (blocked_only_by: these would pass without
+    it). A rejected camera line is listed whether or not it blocks (v3: it does, v3a: it does not)."""
+    tot: dict = {}
+    for r in rows:
+        for k, v in (r.get("no_lane_blocked") or {}).items():
+            tot[k] = tot.get(k, 0) + v
+    if not tot:
+        return None
+    free = tot["slices"] - tot["lane"]
+    share = lambda n: round(n / free, 4) if free else None
+    return {"slices": tot["slices"], "without_lane": free, "no_lane": share(tot["no_lane"]),
+            "short": share(tot["short"]), "blocked": share(tot["blocked"]),
+            "blocked_by": {k: share(tot[k]) for k in BLOCK_REASONS},
+            "blocked_only_by": {k: share(tot[f"only_{k}"]) for k in BLOCK_REASONS}}
+
+
 def every_metres(frames, teacher: LaneTeacher, step: float) -> list[int]:
     """Greedy pick along the odometer: the first frame, then each frame at least `step` metres after the last pick."""
     odo = dict(zip(teacher.frames.tolist(), teacher.odometer.tolist()))
@@ -171,6 +196,8 @@ def main(argv=None):
     p.add_argument("--frames", help="A-B: only frames in this range (e.g. a stretch with lane lines, for QA)")
     p.add_argument("--max-frames", type=int, help="stop after this many frames (trials)")
     p.add_argument("--qa", type=int, default=6)
+    p.add_argument("--qa-frames", help="comma-separated frames to draw QA figures for, besides the --qa evenly spaced "
+                                       "ones (e.g. 10427,10500); frames not labelled in this run are reported")
     p.add_argument("--stage-dir", type=Path, help="copy the scans the frames accumulate here first")
     p.add_argument("--threads", type=int, default=32)
     p.add_argument("--track-yaw-deg", type=float, default=None,
@@ -231,6 +258,13 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     qa = set(np.array(frames)[np.linspace(0, len(frames) - 1, min(args.qa, len(frames))).astype(int)].tolist()) \
         if frames else set()
+    if args.qa_frames:
+        wanted = {int(v) for v in args.qa_frames.split(",") if v.strip()}
+        missing = sorted(wanted - set(frames))
+        qa |= wanted & set(frames)
+        if missing:
+            print(f"--qa-frames: not labelled in this run (not a sampled frame, or outside --frames): {missing}",
+                  flush=True)
     print(f"{seq.sequence}: {len(frames)} frames -> {out}", flush=True)
 
     rows, t0 = [], time.time()
@@ -262,8 +296,10 @@ def main(argv=None):
     if v3:                                    # the share of path slices labelled not ego lane, over the frames
         summary["no_line_slices"] = round(float(np.mean([r.get("no_line_slices", 0.0) for r in rows])), 4) \
             if rows else None
+        summary["no_lane_blocked"] = blocked_summary(rows)
     write_manifest(out / "manifest.json", teacher="lane", dataset=seq.fid(0).split("/")[0], sequence=seq.sequence,
-                   teacher_version="v3" if v3 else ("v2" if cam_dir else "v1"),
+                   teacher_version=("v3a" if cfg.no_lane_ignore_conflict else "v3") if v3 else
+                   ("v2" if cam_dir else "v1"),
                    poses="oxts" if isinstance(seq, KittiRawSequence) else "slam", config=cfg.to_dict(),
                    track_yaw_deg=seq.track_yaw_deg if isinstance(seq, KittiRawSequence) else None,
                    camera_lines=None if cam_dir is None else {

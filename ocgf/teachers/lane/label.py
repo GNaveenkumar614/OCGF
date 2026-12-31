@@ -15,7 +15,9 @@ future and the car's future path, so they are never a model input. Output per fr
              no_marked_lane (lane teacher v3: no lane, and a no-line stretch the LiDAR and the camera agree on, whose
              road is labelled not ego lane)
 Lane teacher v3 (no_lane_targets, branch lanes/ego-lane-1) acts only on frames labelled with camera lines; elsewhere
-its output is v2's (with camera lines) or v1's.
+its output is v2's (with camera lines) or v1's. v3a (no_lane_ignore_conflict): the camera lines the fusion rejected
+(conflict) no longer block "no lane". Both give per-frame counts of what blocked each path slice (no_lane_blocked in
+frames.jsonl; ego_lane.blocked_counts).
 Lane teacher v2 (camera.py), only for frames labelled with camera lines; without them the output is v1's:
   camera_status   ok | missing (the camera step has no file for the frame: labelled from the LiDAR alone)
   camera_outcome  int8 [400, 320] on the lane grid: 0 agree, 1 added (camera paint the LiDAR could not decide),
@@ -147,10 +149,12 @@ class LaneTeacher:
         fused_paint, extra, no_lane = paint, {}, None
         if camera_lines is not None:
             cam = self._camera(frame, camera_lines, edge_raster, fine)
-            if cfg.no_lane_targets:                                    # v3: the LiDAR's paint and faint paint
-                no_lane = {"lidar_paint": paint | uncertain, "camera_band": cam["band"],
-                           "camera_visible": cam["visible_fine"].astype(bool)}
             fused = fuse(paint, uncertain, seen, cam["band"], fine, cfg)
+            if cfg.no_lane_targets:            # v3: the LiDAR's paint and faint paint; the camera lines the fusion
+                no_lane = {"lidar_paint": paint | uncertain,              # kept, and those it rejected (v3a: these
+                           "camera_band": cam["band"] & ~fused["conflict"],   # no longer block)
+                           "camera_rejected": cam["band"] & fused["conflict"],
+                           "camera_visible": cam["visible_fine"].astype(bool)}
             fused_paint = paint | fused["added"]
             uncertain = uncertain & ~fused["added"]                    # faint paint the camera confirms is paint
             extra = dict(added=fused["added"], added_score=cam["score"], conflict=fused["conflict"])
@@ -169,8 +173,12 @@ class LaneTeacher:
             result["ego_status"] = "no_path"
             return result
         boundary = fused_paint & (coherence > cfg.min_coherence)
+        blocked = {} if no_lane is not None else None
         result["ego_lane"], result["slices"] = ego_lane(path, boundary, two_theta, seen, fine, self.grid, cfg,
-                                                        *edge_raster.edges(cfg), edge_raster.g, no_lane=no_lane)
+                                                        *edge_raster.edges(cfg), edge_raster.g, no_lane=no_lane,
+                                                        blocked=blocked)
+        if blocked:
+            result["no_lane_blocked"] = blocked
         result["ego_status"] = ego_status(result["ego_lane"], result["slices"], no_lane is not None)
         return result
 
@@ -222,5 +230,6 @@ def frame_stats(result: dict) -> dict:
             **({"no_line_slices": round(float(slices[:, 7].mean()), 4) if len(slices) else 0.0,
                 "not_ego_cells": int((result["ego_lane"] == 0).sum())} if slices.ndim == 2 and slices.shape[1] > 7
                else {}),
+            **({"no_lane_blocked": result["no_lane_blocked"]} if "no_lane_blocked" in result else {}),
             **({"camera_status": result["camera_status"]} if "camera_status" in result else {}),
             **result.get("camera_counts", {})}

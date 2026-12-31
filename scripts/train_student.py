@@ -129,7 +129,9 @@ def lane_teacher_summary(lane_dir: Path) -> dict:
         m = {}
     cam = m.get("camera_lines") or {}
     no_lane = bool(cam) and bool((m.get("config") or {}).get("no_lane_targets"))
-    teacher = ("v3, camera lines fused, no-lane targets" if no_lane else
+    option_a = no_lane and bool((m.get("config") or {}).get("no_lane_ignore_conflict"))
+    teacher = ("v3a, camera lines fused, no-lane targets, rejected camera lines don't block" if option_a else
+               "v3, camera lines fused, no-lane targets" if no_lane else
                "v2, camera lines fused" if cam else "v1, LiDAR only")
     return {"source": str(lane_dir), "teacher": teacher,
             "camera_model": " ".join(str(cam[k]) for k in ("model", "trained_on", "config") if cam.get(k)) or None,

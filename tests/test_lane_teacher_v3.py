@@ -5,7 +5,11 @@ On the ego-lane step directly (a straight path along x): a marked road is labell
 that both sensors observe becomes not ego lane over its road span; one sensor's marking (a camera line, or LiDAR paint
 or faint paint) keeps a slice unknown, and so do a stretch shorter than no_lane_min_length, road the camera cannot see,
 and a car on the path; parked cars end the road span. Through the whole teacher: v3 without camera lines is v1, an
-unmarked street with kerbs gets no_marked_lane (v2: no_lines), and run_lane_teacher.py records the teacher version."""
+unmarked street with kerbs gets no_marked_lane (v2: no_lines), and run_lane_teacher.py records the teacher version.
+
+v3a (option A, no_lane_ignore_conflict): a camera line the fusion rejected (on asphalt the LiDAR saw clearly without
+paint) no longer blocks a no-line slice, a kept one still does, and v3's labels are the same whether the camera lines
+arrive whole or split into kept and rejected. The blocked counts add up and name the condition that alone blocks."""
 import json
 import sys
 from pathlib import Path
@@ -23,6 +27,7 @@ FINE = BEVGrid(-10.0, 60.0, -20.0, 20.0, 0.05)
 EDGE = BEVGrid(-10.0, 60.0, -20.0, 20.0, 0.1)
 GRID = BEVGrid()
 V3 = LaneConfig(no_lane_targets=True)
+V3A = LaneConfig(no_lane_targets=True, no_lane_ignore_conflict=True)
 FX, FY = FINE.center_grid()
 GX, GY = GRID.center_grid()
 LINE = 1.75
@@ -33,8 +38,9 @@ def lines_at(*ys, x0=-10.0, x1=60.0, half=0.06, xs=FX, ysg=FY):
 
 
 def run(boundary=None, lidar_paint=None, band=None, visible=None, seen=None, obstacle=None, no_lane=True,
-        cfg: LaneConfig = V3):
-    """ego, slices for a straight path along x through the fine raster."""
+        cfg: LaneConfig = V3, rejected=None, blocked=None):
+    """ego, slices for a straight path along x through the fine raster. band: camera lines the fusion kept,
+    rejected: those it rejected (None: no such key, as before v3a)."""
     path = np.column_stack([np.arange(-10.0, 60.0, 0.5), np.zeros(140), np.zeros(140)])
     empty = np.zeros(FINE.shape, bool)
     boundary = empty if boundary is None else boundary
@@ -42,9 +48,10 @@ def run(boundary=None, lidar_paint=None, band=None, visible=None, seen=None, obs
     nl = None if not no_lane else {
         "lidar_paint": boundary if lidar_paint is None else lidar_paint,
         "camera_band": empty if band is None else band,
-        "camera_visible": (FX >= 0) if visible is None else visible}
+        "camera_visible": (FX >= 0) if visible is None else visible,
+        **({} if rejected is None else {"camera_rejected": rejected})}
     return ego_lane(path, boundary, np.zeros(FINE.shape), np.ones(FINE.shape, bool) if seen is None else seen,
-                    FINE, GRID, cfg, *edges, no_lane=nl)
+                    FINE, GRID, cfg, *edges, no_lane=nl, blocked=blocked)
 
 
 def at(ego, x, y):
@@ -112,6 +119,47 @@ def test_parked_cars_end_the_road_span_and_a_car_on_the_path_stays_unknown():
     assert np.isnan(at(ego, 22, 0)) and at(ego, 10, 0) == 0.0 and at(ego, 40, 0) == 0.0
 
 
+# ---- v3a (option A) and the blocked counts ----------------------------------------------------------------------------
+
+def test_v3a_a_rejected_camera_line_no_longer_blocks_no_lane():
+    false_line = lines_at(1.0, x0=5.0, x1=60.0)                     # drawn on clear asphalt over the whole view
+    ego3, s3 = run(rejected=false_line)
+    ego3a, s3a = run(rejected=false_line, cfg=V3A)
+    assert not s3[:, 7].any() and np.isnan(ego3).all()               # v3: every slice the camera sees is blocked
+    assert s3a[:, 7].any() and at(ego3a, 20, 0) == 0.0               # v3a: the road is not ego lane
+    ego_kept, s_kept = run(band=false_line, cfg=V3A)                 # a kept camera line (LiDAR undecided) still
+    assert not s_kept[:, 7].any() and np.isnan(ego_kept).all()       # blocks
+
+
+def test_v3_labels_are_the_same_with_the_camera_lines_split():
+    drawn = lines_at(1.0, x0=20.0, x1=30.0) | lines_at(-2.0, x0=40.0, x1=45.0)
+    kept = lines_at(-2.0, x0=40.0, x1=45.0)
+    whole = run(band=drawn)
+    split = run(band=kept, rejected=drawn & ~kept)
+    for a, b in zip(whole, split):
+        assert np.array_equal(a, b, equal_nan=True)
+
+
+def test_blocked_counts_add_up_and_name_the_condition():
+    false_line = lines_at(1.0, x0=20.0, x1=30.0)
+    got = {}
+    for name, cfg in (("v3", V3), ("v3a", V3A)):
+        counts: dict = {}
+        _, s = run(rejected=false_line, cfg=cfg, blocked=counts)
+        assert counts["slices"] == len(s) and counts["lane"] == 0
+        assert counts["no_lane"] + counts["short"] + counts["blocked"] == counts["slices"] - counts["lane"]
+        assert counts["no_lane"] == int(s[:, 7].sum())
+        assert counts["only_camera_view"] == 40                      # 10 m behind the car: the camera sees nothing
+        assert counts["camera_rejected"] == counts["only_camera_rejected"] > 30   # x 20-30: the rejected line alone
+        got[name] = counts
+    v3, v3a = got["v3"], got["v3a"]
+    assert v3["blocked"] - v3a["blocked"] == v3["only_camera_rejected"]   # v3a: exactly those slices now pass
+    assert v3a["no_lane"] > v3["no_lane"] and v3a["blocked"] == v3a["only_camera_view"]
+    marked: dict = {}
+    run(boundary=lines_at(LINE, -LINE), band=lines_at(LINE, -LINE), cfg=V3A, blocked=marked)
+    assert marked["lane"] > 0 and marked["no_lane"] == 0
+
+
 # ---- the whole teacher ------------------------------------------------------------------------------------------------
 
 def test_v3_without_camera_lines_is_v1():
@@ -148,6 +196,32 @@ def test_an_unmarked_street_gets_no_marked_lane(raw_camera):
     assert not (marked["ego_lane"] == 0.0)[np.abs(GY) < 1.0].any()    # a centre line: never "no lane" on the path
 
 
+def test_v3a_an_unmarked_street_with_a_false_camera_line(raw_camera):
+    """The camera draws a line down an unmarked street (as on KITTI-360 0000): the fusion rejects it (conflict); v3
+    then labels no road no lane, v3a does, and its counts say the rejected line was all that blocked v3."""
+    from test_lane_camera import image_line
+    from test_lane_teacher import FakeStreet
+    from ocgf.teachers.lane.camera import CONFLICT
+
+    class Street(FakeStreet):
+        camera = raw_camera
+
+    false = {"lines": [image_line(raw_camera, 1.0, -1.73, 5.5, 55.0)], "scores": [0.8]}
+    street = lambda **kw: Street(kerbs=(-3.0, 3.0), **kw)
+    v3 = LaneTeacher(street(centre_line=False), V3).label_frame(30, false)
+    v3a = LaneTeacher(street(centre_line=False), V3A).label_frame(30, false)
+    assert (v3a["camera_outcome"] == CONFLICT).any()
+    for key in ("paint", "direction"):                                  # the paint targets are untouched
+        assert np.array_equal(v3[key], v3a[key], equal_nan=True), key
+    assert v3["ego_status"] == "no_lines" and v3a["ego_status"] == "no_marked_lane"
+    assert at(v3a["ego_lane"], 20, 0) == 0.0
+    b3, b3a = v3["no_lane_blocked"], v3a["no_lane_blocked"]
+    assert b3["only_camera_rejected"] > 100 and b3a["camera_rejected"] == b3["camera_rejected"]
+    assert b3a["no_lane"] > b3["no_lane"] and frame_stats(v3a)["no_lane_blocked"] == b3a
+    marked = LaneTeacher(street(centre_line=True), V3A).label_frame(30, false)
+    assert not (marked["ego_lane"] == 0.0)[np.abs(GY) < 1.0].any()    # a centre line: never "no lane" on the path
+
+
 def test_run_lane_teacher_records_v3(tmp_path):
     sys.path.insert(0, str(REPO / "scripts"))
     import run_lane_teacher
@@ -162,16 +236,30 @@ def test_run_lane_teacher_records_v3(tmp_path):
     write_manifest(lines_dir / "manifest.json", teacher="lane_camera", sequence=DRIVE, model="test", config="test")
     common = ["--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE, "--frames", "30-31", "--all-frames",
               "--qa", "1", "--track-yaw-deg", "0", "--camera-lines", str(tmp_path / "camera")]
-    for v in ("v2", "v3"):
+    for v in ("v2", "v3", "v3a"):
         run_lane_teacher.main(common + ["--out", str(tmp_path / v), "--config",
-                                        str(REPO / "configs" / "teachers" / f"lane_{v}.yaml")])
-    m2, m3 = (json.loads((tmp_path / v / DRIVE / "manifest.json").read_text()) for v in ("v2", "v3"))
+                                        str(REPO / "configs" / "teachers" / f"lane_{v}.yaml")]
+                              + (["--qa-frames", "31,99"] if v == "v3a" else []))
+    m2, m3, m3a = (json.loads((tmp_path / v / DRIVE / "manifest.json").read_text()) for v in ("v2", "v3", "v3a"))
     assert m2["teacher_version"] == "v2" and m3["teacher_version"] == "v3" and "no_line_slices" in m3
+    assert m3a["teacher_version"] == "v3a" and m3a["config"]["no_lane_ignore_conflict"] is True
+    assert "no_lane_blocked" not in m2
+    for m in (m3, m3a):
+        b = m["no_lane_blocked"]
+        assert b["slices"] > 0 and set(b["blocked_by"]) == set(b["blocked_only_by"]) == {
+            "lidar_cover", "camera_view", "lidar_paint", "camera_line", "camera_rejected", "obstacle"}
+        if b["without_lane"]:
+            assert abs(b["no_lane"] + b["short"] + b["blocked"] - 1.0) < 1e-3
+    assert sorted(p.name for p in (tmp_path / "v3a" / DRIVE / "qa").glob("*.png")) == [
+        "0000000030.png", "0000000031.png"]                           # --qa 1 picks 30; --qa-frames adds 31 (99: none)
+    rows = [json.loads(line) for line in (tmp_path / "v3a" / DRIVE / "frames.jsonl").read_text().splitlines()]
+    assert all("no_lane_blocked" in r for r in rows if r["ego_status"] != "no_path")
     assert "no_marked_lane" in m3["ego_statuses"] and m3["config"]["no_lane_targets"] is True
     a, b = (load_result(tmp_path / v / DRIVE / "0000000030.npz") for v in ("v2", "v3"))
     assert b["slices"].shape[1] == 8 and np.array_equal(a["paint"], b["paint"], equal_nan=True)
     assert (tmp_path / "v3" / DRIVE / "qa").is_dir()
     sys.path.insert(0, str(REPO / "scripts"))
     from train_student import lane_teacher_summary
-    assert lane_teacher_summary(tmp_path / "v3" / DRIVE)["teacher"].startswith("v3")
+    assert lane_teacher_summary(tmp_path / "v3" / DRIVE)["teacher"].startswith("v3,")
+    assert lane_teacher_summary(tmp_path / "v3a" / DRIVE)["teacher"].startswith("v3a,")
     assert lane_teacher_summary(tmp_path / "v2" / DRIVE)["teacher"].startswith("v2")

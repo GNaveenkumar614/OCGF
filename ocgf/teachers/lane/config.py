@@ -75,6 +75,11 @@ class LaneConfig:
     no_lane_min_observed: float = 0.9      # share of a slice's road span (path to the first kerb or obstacle, else
                                            # max_offset, per side) that LiDAR returns cover, and the share the camera
                                            # sees; a slice with less stays unknown
+    no_lane_ignore_conflict: bool = False  # v3a (2026-12-31): a camera line drawn on asphalt the LiDAR saw clearly
+                                           # without paint (camera outcome conflict, already ignored for the paint
+                                           # target) does not block a no-line slice; a camera line where the LiDAR is
+                                           # undecided still does. On drive 0000 (almost unmarked) 96 % of the camera
+                                           # line cells were conflict, and v3 labelled 0.1 % of the path no lane
 
     @classmethod
     def from_dict(cls, values: dict | None) -> "LaneConfig":
