@@ -76,6 +76,12 @@ def run_split_frames(run: Path, sequence: str, part: str, splits_dir: Path | Non
         raise SystemExit(f"--split-part: {path} is missing (every train_student output folder has one)")
     m = json.loads(path.read_text())
     name, resolved = m.get("split"), m.get("split_resolved")
+    if isinstance(name, list):                                 # a mixed run: each drive had its own split
+        by_drive = m.get("splits_by_drive") or {}
+        if sequence not in by_drive:
+            raise SystemExit(f"--split-part: drive {sequence} was not trained in this run (its drives: "
+                             f"{sorted(by_drive)})")
+        name, resolved = by_drive[sequence], (resolved or {}).get(by_drive[sequence])
     splits_dir = splits_dir or SPLITS_DIR
     split_file = splits_dir / f"{name}.json"
     if not name or not split_file.exists():
