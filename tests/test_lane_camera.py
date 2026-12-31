@@ -209,3 +209,102 @@ def test_the_teacher_fuses_camera_lines_on_a_raw_drive(tmp_path):
     assert json.loads((tmp_path / "v1" / DRIVE / "manifest.json").read_text()).get("camera") is None
     rows = [json.loads(r) for r in (tmp_path / "v2" / DRIVE / "frames.jsonl").read_text().splitlines()]
     assert rows[0]["camera_lines"] == 2 and rows[0]["camera_cells"] > 0
+
+
+# ---- the camera step on both sources (branch lanes/ego-lane-1) ---------------------------------------------------------
+
+class _StubDetector:
+    """Stands in for UFLD: one fixed line per image, and a record of the images it saw."""
+    seen: list = []
+
+    def __init__(self, repo, weights, config, device):
+        self.dataset = "stub"
+
+    def detect(self, image):
+        _StubDetector.seen.append(image.shape)
+        h, w = image.shape[:2]
+        return [np.array([[w * 0.45, h * 0.95], [w * 0.5, h * 0.6]])], [0.9]
+
+
+def _camera_args(tmp_path, *source):
+    weights = tmp_path / "w.pth"
+    weights.write_bytes(b"stub weights")
+    return [*source, "--ufld-repo", str(tmp_path), "--weights", str(weights), "--out", str(tmp_path / "cam"),
+            "--threads", "2", "--device", "cpu"]
+
+
+@pytest.fixture(scope="module")
+def kitti360_dev(tmp_path_factory):
+    """A prepared KITTI-360 dev sample from fake data (as test_kitti360_loader)."""
+    import zipfile
+    from kitti360_fixtures import make_fake_kitti360, SEQ
+    from ocgf.datasets.prepare_kitti360 import PrepConfig, run_all
+    tmp = tmp_path_factory.mktemp("k360cam")
+    paths = make_fake_kitti360(tmp, n_frames=40)
+    cfg = PrepConfig(sequence=SEQ, input_root=paths["input_root"], out_dir=tmp / "out", scratch_dir=tmp / "scratch",
+                     sources=paths["sources"], min_future_m=20.0, n_overlays=0, dev_frames=12)
+    run_all(cfg, log=lambda msg: None)
+    with zipfile.ZipFile(cfg.out_dir / "dev_sample.zip") as z:
+        z.extractall(tmp)
+    return tmp / "dev_sample" / "dataset_map.yaml", SEQ
+
+
+def test_the_camera_step_runs_on_a_kitti360_drive_with_the_teachers_frames(tmp_path, monkeypatch, kitti360_dev):
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(REPO / "scripts"))
+    import run_lane_camera
+    from ocgf.datasets.kitti360 import Kitti360Sequence
+    monkeypatch.setattr("ocgf.teachers.lane.ufld.LaneDetector", _StubDetector)
+    dmap, seq_name = kitti360_dev
+    seq = Kitti360Sequence(dmap)
+    _StubDetector.seen = []
+    run_lane_camera.main(_camera_args(tmp_path, "--dataset-map", str(dmap)))
+    out = tmp_path / "cam" / seq_name
+    sampled = [int(f) for f in seq.usable_frames(sampled=True)]
+    assert sampled and sorted(int(p.stem) for p in out.glob("0*.json")) == sampled     # the lane teacher's 5 m frames
+    assert all(s == (seq.camera.height, seq.camera.width, 3) for s in _StubDetector.seen)   # RGB, full size
+    m = json.loads((out / "manifest.json").read_text())
+    assert m["dataset"] == "kitti360" and m["teacher"] == "lane_camera" and m["frames"] == len(sampled)
+    assert m["image_size"] == [seq.camera.width, seq.camera.height]
+    run_lane_camera.main(_camera_args(tmp_path, "--dataset-map", str(dmap), "--all-frames"))
+    every = [int(f) for f in seq.usable_frames()]
+    assert sorted(int(p.stem) for p in out.glob("0*.json")) == every and len(every) >= len(sampled)
+
+
+def test_the_camera_step_on_a_raw_drive_is_unchanged(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(REPO / "scripts"))
+    import run_lane_camera
+    from test_kitti_raw import DRIVE, lane_drive
+    monkeypatch.setattr("ocgf.teachers.lane.ufld.LaneDetector", _StubDetector)
+    lane_drive(tmp_path / "input")
+    run_lane_camera.main(_camera_args(tmp_path, "--kitti-raw", str(tmp_path / "input"), "--sequence", DRIVE,
+                                      "--frames", "30-31"))
+    out = tmp_path / "cam" / DRIVE
+    assert sorted(p.name for p in out.glob("0*.json")) == ["0000000030.json", "0000000031.json"]
+    assert json.loads((out / "manifest.json").read_text())["dataset"] == "kitti_raw"
+
+
+def test_a_kitti360_drive_needs_its_sequence(tmp_path):
+    sys.path.insert(0, str(REPO / "scripts"))
+    import run_lane_camera
+    with pytest.raises(SystemExit, match="needs --sequence"):
+        run_lane_camera.main(_camera_args(tmp_path, "--input-root", str(tmp_path)))
+    with pytest.raises(SystemExit):                                      # one source only
+        run_lane_camera.main(_camera_args(tmp_path, "--input-root", str(tmp_path), "--kitti-raw", str(tmp_path)))
+
+
+def test_the_lane_teacher_finds_kitti360_camera_lines(tmp_path, monkeypatch, kitti360_dev):
+    pytest.importorskip("torch")
+    sys.path.insert(0, str(REPO / "scripts"))
+    import run_lane_camera
+    import run_lane_teacher
+    monkeypatch.setattr("ocgf.teachers.lane.ufld.LaneDetector", _StubDetector)
+    dmap, seq_name = kitti360_dev
+    run_lane_camera.main(_camera_args(tmp_path, "--dataset-map", str(dmap)))
+    run_lane_teacher.main(["--dataset-map", str(dmap), "--out", str(tmp_path / "labels"), "--qa", "0",
+                           "--config", str(REPO / "configs" / "teachers" / "lane_v2.yaml"),
+                           "--camera-lines", str(tmp_path / "cam")])
+    m = json.loads((tmp_path / "labels" / seq_name / "manifest.json").read_text())
+    assert m["dataset"] == "kitti360" and m["poses"] == "slam" and m["camera_lines"]["model"].startswith("UFLD")
+    assert m["frames"] > 0 and m["camera"]["statuses"]["ok"] == m["frames"]
