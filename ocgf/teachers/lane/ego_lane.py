@@ -15,6 +15,15 @@ paint on either side: an unmarked carriageway is not split into lanes. Stretches
 are dropped (the two ends of a crossing marking are not a lane). Each remaining slice marks the cells between its
 boundaries as ego lane (1) and the cells up to outside_margin beyond them as not ego lane (0); every other cell is
 unknown. Each side's kind is kept (NONE, PAINT, KERB, OBSTACLE), so a consumer can keep paint-only lanes.
+
+"No lane" targets (lane teacher v3, branch lanes/ego-lane-1; no_line_slices): without them an unmarked street leaves
+the whole ego target unknown, so a student never learns that there is no lane. A slice is a no-line slice when, on
+both sides, its road span (from the path to the first kerb or obstacle, else max_offset) is covered by LiDAR returns
+and seen by the camera (each at least no_lane_min_observed of it), and neither the LiDAR (paint or faint paint) nor
+the camera (a drawn camera line) shows any marking in it, and no obstacle stands on the path. Each sensor misses real
+paint sometimes (worn lines, pose blur, shadow), so the two must agree; one alone leaves the slice unknown. Runs of
+no-line slices shorter than no_lane_min_length stay unknown; the others mark their road span as not ego lane (0).
+They never touch a slice that has a lane. The slices array then gets an eighth column, 1 for a no-line slice.
 """
 from __future__ import annotations
 
@@ -134,17 +143,48 @@ def drop_short_runs(mask: np.ndarray, min_len: int) -> np.ndarray:
     return out
 
 
+def no_line_slices(samples: np.ndarray, found: np.ndarray, kinds: np.ndarray, lidar_paint: np.ndarray,
+                   seen: np.ndarray, camera_band: np.ndarray, camera_visible: np.ndarray, fine: BEVGrid,
+                   cfg: LaneConfig, obstacle: np.ndarray | None = None,
+                   edge_grid: BEVGrid | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """(no_line [S] bool, spans [S, 2] m to the left and right) per slice (module docstring). found, kinds: the
+    boundary search's raw result (find_boundaries); lidar_paint: paint or faint paint, camera_band: the drawn camera
+    lines, camera_visible: the camera's view of the ground, seen: LiDAR coverage, all on the fine raster."""
+    offsets = np.arange(0.0, cfg.max_offset + 1e-9, fine.res / 2)
+    no_line = np.ones(len(samples), bool)
+    spans = np.full((len(samples), 2), cfg.max_offset)
+    for side, sign in ((0, 1.0), (1, -1.0)):
+        edge = np.isin(kinds[:, side], (KERB, OBSTACLE)) & np.isfinite(found[:, side])
+        spans[edge, side] = found[edge, side]                    # the road ends at the kerb or the parked car
+        nx, ny = -np.sin(samples[:, 2]) * sign, np.cos(samples[:, 2]) * sign
+        px = samples[:, 0, None] + nx[:, None] * offsets[None]
+        py = samples[:, 1, None] + ny[:, None] * offsets[None]
+        within = offsets[None] <= spans[:, side, None] + 1e-9
+        n = within.sum(1)
+        lidar = (_sample(seen, fine, px, py, False) & within).sum(1)
+        camera = (_sample(camera_visible, fine, px, py, False) & within).sum(1)
+        marked = ((_sample(lidar_paint, fine, px, py, False) | _sample(camera_band, fine, px, py, False))
+                  & within).any(1)
+        no_line &= (lidar >= cfg.no_lane_min_observed * n) & (camera >= cfg.no_lane_min_observed * n) & ~marked
+    if edge_grid is not None and obstacle is not None:
+        no_line &= ~_sample(obstacle, edge_grid, samples[:, 0], samples[:, 1], False)   # a car stands on the path
+    return no_line, spans
+
+
 def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen: np.ndarray, fine: BEVGrid,
              grid: BEVGrid, cfg: LaneConfig, height: np.ndarray | None = None, obstacle: np.ndarray | None = None,
-             edge_grid: BEVGrid | None = None) -> tuple[np.ndarray, np.ndarray]:
+             edge_grid: BEVGrid | None = None, no_lane: dict | None = None) -> tuple[np.ndarray, np.ndarray]:
     """(ego [nx, ny] float32 on `grid`: 1 ego lane, 0 not, NaN unknown; slices [S, 7]: x, y, heading, left, right,
     left kind, right kind). boundary: line-like paint on the fine raster; two_theta: its orientation
-    (paint.line_orientation); height, obstacle on edge_grid: the road edges (edges.EdgeRaster)."""
+    (paint.line_orientation); height, obstacle on edge_grid: the road edges (edges.EdgeRaster). no_lane (lane teacher
+    v3): {"lidar_paint", "camera_band", "camera_visible"} on the fine raster: no-line stretches become not ego lane,
+    and slices gets an eighth column (1: a no-line slice)."""
     ego = np.full(grid.shape, np.nan, np.float32)
     samples = resample_path(path, cfg.slice_step, fine)                # the search area reaches beyond the grid
     if not len(samples):
-        return ego, np.zeros((0, 7))
+        return ego, np.zeros((0, 7 if no_lane is None else 8))
     found, kinds = find_boundaries(samples, boundary, two_theta, seen, fine, cfg, height, obstacle, edge_grid)
+    raw_found, raw_kinds = found.copy(), kinds.copy()
     bounds = np.full_like(found, np.nan)
     for side in (0, 1):
         paint = bridge_gaps(np.where(kinds[:, side] == PAINT, found[:, side], np.nan), cfg.slice_step, cfg.max_gap)
@@ -167,7 +207,14 @@ def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen
     bounds[~ok], kinds[~ok] = np.nan, NONE
     slices = np.column_stack([samples, bounds, kinds.astype(np.float64)])
     good = np.isfinite(bounds).all(1)
-    if not good.any():
+    none, spans = np.zeros(len(samples), bool), np.zeros((len(samples), 2))
+    if no_lane is not None:
+        no_line, spans = no_line_slices(samples, raw_found, raw_kinds, no_lane["lidar_paint"], seen,
+                                        no_lane["camera_band"], no_lane["camera_visible"], fine, cfg, obstacle,
+                                        edge_grid)
+        none = drop_short_runs(no_line & ~good, int(np.ceil(cfg.no_lane_min_length / cfg.slice_step - 1e-9)))
+        slices = np.column_stack([slices, none.astype(np.float64)])
+    if not good.any() and not none.any():
         return ego, slices
     total = np.zeros(grid.shape)
     count = np.zeros(grid.shape)
@@ -180,6 +227,11 @@ def ego_lane(path: np.ndarray, boundary: np.ndarray, two_theta: np.ndarray, seen
         value = ((o > -right) & (o < left)).astype(np.float64)[inside]
         np.add.at(total, (ix, iy), value)
         np.add.at(count, (ix, iy), 1.0)
+    for (x, y, h), (left, right) in zip(samples[none], spans[none]):
+        o = lateral[(lateral >= -right) & (lateral <= left)]          # the road span: not ego lane
+        px, py = x - np.sin(h) * o, y + np.cos(h) * o
+        inside = grid.inside(px, py)
+        np.add.at(count, grid.index(px[inside], py[inside]), 1.0)
     hit = count > 0
     ego[hit] = (total[hit] / count[hit]).astype(np.float32)
     return ego, slices

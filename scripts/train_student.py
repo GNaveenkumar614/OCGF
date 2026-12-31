@@ -109,7 +109,10 @@ def lane_teacher_summary(lane_dir: Path) -> dict:
     except (OSError, ValueError):
         m = {}
     cam = m.get("camera_lines") or {}
-    return {"source": str(lane_dir), "teacher": "v2, camera lines fused" if cam else "v1, LiDAR only",
+    no_lane = bool(cam) and bool((m.get("config") or {}).get("no_lane_targets"))
+    teacher = ("v3, camera lines fused, no-lane targets" if no_lane else
+               "v2, camera lines fused" if cam else "v1, LiDAR only")
+    return {"source": str(lane_dir), "teacher": teacher,
             "camera_model": " ".join(str(cam[k]) for k in ("model", "trained_on", "config") if cam.get(k)) or None,
             "camera_weights_sha256": cam.get("weights_sha256"), "track_yaw_deg": m.get("track_yaw_deg"),
             "code": (m.get("code") or {}).get("commit"), "created_utc": m.get("created_utc"), "frames": m.get("frames")}

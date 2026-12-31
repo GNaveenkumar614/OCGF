@@ -8,9 +8,14 @@ future and the car's future path, so they are never a model input. Output per fr
   ego_lane   float16 [200, 160] on the BEV grid (0.25 m): 1 ego lane, 0 not, NaN unknown
   slices     float32 [S, 7]: the path slices behind ego_lane (x, y, heading, left and right offsets, left and right
              kinds: 0 none, 1 paint, 2 kerb, 3 obstacle; ego_lane.py), for QA and for keeping paint-only lanes; they run
-             search_margin beyond the grid at both ends
+             search_margin beyond the grid at both ends. Lane teacher v3: [S, 8], the eighth column 1 for a no-line
+             slice
   status     ok | no_surface (no road-surface returns near the frame)
-  ego_status ok | no_path (future path shorter than trajectory_length) | no_lines (no lane boundaries found)
+  ego_status ok | no_path (future path shorter than trajectory_length) | no_lines (no lane boundaries found) |
+             no_marked_lane (lane teacher v3: no lane, and a no-line stretch the LiDAR and the camera agree on, whose
+             road is labelled not ego lane)
+Lane teacher v3 (no_lane_targets, branch lanes/ego-lane-1) acts only on frames labelled with camera lines; elsewhere
+its output is v2's (with camera lines) or v1's.
 Lane teacher v2 (camera.py), only for frames labelled with camera lines; without them the output is v1's:
   camera_status   ok | missing (the camera step has no file for the frame: labelled from the LiDAR alone)
   camera_outcome  int8 [400, 320] on the lane grid: 0 agree, 1 added (camera paint the LiDAR could not decide),
@@ -139,9 +144,12 @@ class LaneTeacher:
             return result
         seen = observed(counts, fine, cfg.coverage_radius)
         paint, uncertain = detect_paint(*paint_evidence(raster.sums(), counts, cfg), cfg)
-        fused_paint, extra = paint, {}
+        fused_paint, extra, no_lane = paint, {}, None
         if camera_lines is not None:
             cam = self._camera(frame, camera_lines, edge_raster, fine)
+            if cfg.no_lane_targets:                                    # v3: the LiDAR's paint and faint paint
+                no_lane = {"lidar_paint": paint | uncertain, "camera_band": cam["band"],
+                           "camera_visible": cam["visible_fine"].astype(bool)}
             fused = fuse(paint, uncertain, seen, cam["band"], fine, cfg)
             fused_paint = paint | fused["added"]
             uncertain = uncertain & ~fused["added"]                    # faint paint the camera confirms is paint
@@ -162,9 +170,21 @@ class LaneTeacher:
             return result
         boundary = fused_paint & (coherence > cfg.min_coherence)
         result["ego_lane"], result["slices"] = ego_lane(path, boundary, two_theta, seen, fine, self.grid, cfg,
-                                                        *edge_raster.edges(cfg), edge_raster.g)
-        result["ego_status"] = "ok" if np.isfinite(result["ego_lane"]).any() else "no_lines"
+                                                        *edge_raster.edges(cfg), edge_raster.g, no_lane=no_lane)
+        result["ego_status"] = ego_status(result["ego_lane"], result["slices"], no_lane is not None)
         return result
+
+
+def ego_status(ego: np.ndarray, slices: np.ndarray, v3: bool) -> str:
+    """ok (an ego lane on the grid), no_marked_lane (v3: none, but a no-line stretch labelled not ego lane) or
+    no_lines. Without v3 a frame is ok wherever its ego target is known (v1 and v2 unchanged)."""
+    if not v3:
+        return "ok" if np.isfinite(ego).any() else "no_lines"
+    if (np.nan_to_num(ego, nan=0.0) > 0.5).any():
+        return "ok"
+    if slices.shape[1] > 7 and slices[:, 7].any() and np.isfinite(ego).any():
+        return "no_marked_lane"
+    return "no_lines"
 
 
 def save_result(path, result: dict) -> None:
@@ -199,5 +219,8 @@ def frame_stats(result: dict) -> dict:
             "ego_cells": int((np.nan_to_num(result["ego_lane"]) > 0.5).sum()),
             "slices_with_lane": round(float(lane.mean()), 4) if len(slices) else 0.0,
             "lane_both_paint": round(float(both_paint.mean()), 4) if both_paint.size else 0.0,
+            **({"no_line_slices": round(float(slices[:, 7].mean()), 4) if len(slices) else 0.0,
+                "not_ego_cells": int((result["ego_lane"] == 0).sum())} if slices.ndim == 2 and slices.shape[1] > 7
+               else {}),
             **({"camera_status": result["camera_status"]} if "camera_status" in result else {}),
             **result.get("camera_counts", {})}

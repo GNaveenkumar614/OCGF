@@ -1,0 +1,58 @@
+# Lane teacher v3 (branch lanes/ego-lane-1, 2026-12-31): v2's settings unchanged, plus "no lane" ego targets
+# (ocgf/teachers/lane/ego_lane.py, no_line_slices). Along stretches of the car's path where neither the LiDAR (no paint,
+# no faint paint) nor the camera lane lines show any marking, on road both sensors observed, the road is labelled not
+# ego lane, so the student learns that an unmarked street has no lane 1. One sensor alone never does it. Acts only on
+# frames labelled with camera lines (run_lane_teacher.py --camera-lines). Physical defaults, never tuned on labels.
+surface_band: 0.1
+min_range: 3.0
+max_range: 25.0
+min_ring_returns: 50
+window_back: 25.0
+window_ahead: 75.0
+neighbour_step: 1.0
+raster_res: 0.05
+smooth_sigma: 0.05
+background_sigma: 0.5
+noise_sigma: 1.0
+min_support: 1.0
+paint_contrast: 0.15
+paint_z: 3.0
+uncertain_contrast: 0.05
+uncertain_z: 1.5
+min_paint_area: 0.05
+heatmap_sigma: 0.15
+coverage_radius: 0.3
+direction_sigma: 0.15
+min_coherence: 0.5
+ground_band: 0.3
+obstacle_min: 0.3
+obstacle_max: 3.0
+edge_res: 0.1
+kerb_step: 0.07
+kerb_span: 0.3
+obstacle_scans: 3
+obstacle_ratio: 0.5
+obstacle_clearance: 0.2
+min_edge_offset: 1.0
+require_paint_side: true
+trajectory_length: 50.0
+search_margin: 10.0
+slice_step: 0.25
+max_angle: 20.0
+min_offset: 0.5
+max_offset: 3.5
+min_width: 2.2
+max_width: 5.0
+max_gap: 10.0
+smooth_slices: 9
+min_lane_length: 5.0
+outside_margin: 1.5
+camera_line_width: 0.15
+camera_densify_px: 1.0
+camera_join: 4.0
+camera_ground_sigma: 0.5
+camera_tolerance: 0.1
+camera_min_score: 0.0
+no_lane_targets: true
+no_lane_min_length: 10.0
+no_lane_min_observed: 0.9

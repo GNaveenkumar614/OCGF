@@ -23,6 +23,11 @@ scripts/run_lane_camera.py (found under the given folder by their manifest) are 
 (ocgf/teachers/lane/camera.py). A frame without a camera file is labelled from the LiDAR alone (camera_status
 missing). frames.jsonl gets per-frame fine-cell counts (camera lines by outcome; LiDAR paint the camera can see, and
 the part of it with no camera line), and the manifest the pooled shares.
+
+Lane teacher v3 (--camera-lines with --config configs/teachers/lane_v3.yaml; branch lanes/ego-lane-1): along stretches
+of the path where neither the LiDAR nor the camera sees any line, the road is labelled not ego lane (ego_status
+no_marked_lane when the frame has no lane), so the student learns that an unmarked street has no lane 1. The QA
+figures draw those stretches of the path in red; frames.jsonl and the manifest count them.
 """
 import argparse
 import json
@@ -47,6 +52,7 @@ REPO = Path(__file__).resolve().parents[1]
 POSE_CORRECTIONS = REPO / "configs" / "data_sources" / "kitti_raw_pose_corrections.yaml"
 PAINT, EGO, PATH = (1.0, 0.85, 0.0), (0.0, 0.8, 1.0), (1.0, 0.2, 0.8)
 CAM_ADDED, CAM_CONFLICT, CAM_LINE = (0.3, 0.6, 1.0), (0.9, 0.1, 0.1), (0.45, 0.75, 1.0)   # lane teacher v2
+NO_LANE = (0.85, 0.0, 0.0)                                                                  # lane teacher v3
 
 
 def track_yaw_for(sequence: str, given=None, path: Path = POSE_CORRECTIONS) -> float:
@@ -79,6 +85,8 @@ def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGr
     s = result["slices"]
     if len(s):
         ax.plot(s[:, 1], s[:, 0], color=PATH, lw=1)
+        if s.shape[1] > 7 and s[:, 7].any():                          # v3: no-line stretches (not ego lane)
+            ax.plot(np.where(s[:, 7] > 0, s[:, 1], np.nan), s[:, 0], color=NO_LANE, lw=3, alpha=0.8)
         for sign, col in ((1, 3), (-1, 4)):
             off = sign * s[:, col]
             for kind, colour in EDGE_COLOURS.items():
@@ -87,6 +95,8 @@ def draw_qa(path, fid, image, points, result, camera, grid: BEVGrid, fine: BEVGr
                         ms=1.5)
     ax.axhline(0, color="white", lw=0.5, ls=":")
     camera_note = "; camera: added (blue), conflict (red)" if "camera_added_fine" in result else ""
+    if len(s) and s.shape[1] > 7:
+        camera_note += ";\nno line seen by LiDAR and camera: path in thick red (labelled not ego lane)"
     ax.set_title("road-surface contrast, paint (yellow), uncertain (orange), path (magenta)" + camera_note
                  + ";\nego-lane boundary at paint (cyan), kerb (green), obstacle (red)", fontsize=9)
     ax.set_xlabel("y (m, left)", fontsize=8)
@@ -242,13 +252,18 @@ def main(argv=None):
     (out / "frames.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
     count = lambda key, value: sum(r[key] == value for r in rows)
     summary = {"statuses": {s: count("status", s) for s in ("ok", "no_surface")},
-               "ego_statuses": {s: count("ego_status", s) for s in ("ok", "no_path", "no_lines")},
+               "ego_statuses": {s: count("ego_status", s) for s in ("ok", "no_path", "no_lines", "no_marked_lane")},
                "mean_seen": round(float(np.mean([r["seen"] for r in rows])), 4) if rows else None,
                "mean_paint": round(float(np.mean([r["paint"] for r in rows])), 4) if rows else None,
                "frames_with_paint": sum(r["paint"] > 0 for r in rows)}
     if cam_dir:
         summary["camera"] = camera_summary(rows)
+    v3 = cam_dir is not None and cfg.no_lane_targets
+    if v3:                                    # the share of path slices labelled not ego lane, over the frames
+        summary["no_line_slices"] = round(float(np.mean([r.get("no_line_slices", 0.0) for r in rows])), 4) \
+            if rows else None
     write_manifest(out / "manifest.json", teacher="lane", dataset=seq.fid(0).split("/")[0], sequence=seq.sequence,
+                   teacher_version="v3" if v3 else ("v2" if cam_dir else "v1"),
                    poses="oxts" if isinstance(seq, KittiRawSequence) else "slam", config=cfg.to_dict(),
                    track_yaw_deg=seq.track_yaw_deg if isinstance(seq, KittiRawSequence) else None,
                    camera_lines=None if cam_dir is None else {

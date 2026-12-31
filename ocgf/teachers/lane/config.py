@@ -68,6 +68,13 @@ class LaneConfig:
     camera_ground_sigma: float = 0.5       # m: smoothing of the accumulated ground height the lines are lifted to
     camera_tolerance: float = 0.1          # m: camera paint this close to LiDAR paint agrees with it
     camera_min_score: float = 0.0          # camera lines with a lower existence score are left out
+    # "no lane" targets (lane teacher v3, branch lanes/ego-lane-1, ego_lane.no_line_slices): only for frames labelled
+    # with camera lines, because the LiDAR and the camera must both see no line
+    no_lane_targets: bool = False          # v3: ego target 0 along a path stretch where neither sensor sees any line
+    no_lane_min_length: float = 10.0       # m of path: a shorter no-line stretch stays unknown
+    no_lane_min_observed: float = 0.9      # share of a slice's road span (path to the first kerb or obstacle, else
+                                           # max_offset, per side) that LiDAR returns cover, and the share the camera
+                                           # sees; a slice with less stays unknown
 
     @classmethod
     def from_dict(cls, values: dict | None) -> "LaneConfig":
