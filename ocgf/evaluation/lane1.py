@@ -9,6 +9,8 @@ the lane, so a curve does not widen it) within [min_width, max_width], the lane 
   ok              lane 1 found
   no_marked_lane  no cell reaches the threshold: the model sees no marked lane (shown as "no marked lane")
   rejected        lane-like cells exist, but none ahead of the car, or the region fails a limit (reason given)
+The width is measured on that region, whatever bounds it: the ego head predicts the region itself, with or without a
+marking the paint head sees. "region" keeps the measured region of a frame rejected by a limit, for display only.
 
 The polygons are the region's outline row by row (one row every polygon_step metres ahead): in BEV metres (LiDAR frame:
 x ahead, y left) and, lifted to the ground height and projected, in image pixels (rows whose two edges are in view).
@@ -61,9 +63,11 @@ def lane_shape(x: np.ndarray, right: np.ndarray, left: np.ndarray) -> tuple[floa
 
 def select_lane1(p_ego: np.ndarray, grid: BEVGrid = BEVGrid(), cfg: Lane1Config = Lane1Config()) -> dict:
     """Lane 1 from one frame's p_ego [nx, ny] (module docstring): {"status", "reason", "mask" [nx, ny] bool,
+    "region" [nx, ny] bool (the region measured: lane 1, or the one a limit rejected; empty when none was picked),
     "length_m", "width_m", "rows" (x, y_right, y_left of the polygon rows), "polygon_bev" [[x, y], ...] (left edge
     ahead, then right edge back), "label_xy"}."""
-    out = {"status": "no_marked_lane", "reason": None, "mask": np.zeros(grid.shape, bool), "length_m": 0.0,
+    out = {"status": "no_marked_lane", "reason": None, "mask": np.zeros(grid.shape, bool),
+           "region": np.zeros(grid.shape, bool), "length_m": 0.0,
            "width_m": 0.0, "rows": (np.zeros(0), np.zeros(0), np.zeros(0)), "polygon_bev": [], "label_xy": None}
     lane = np.nan_to_num(p_ego, nan=0.0) >= cfg.threshold
     if not lane.any():
@@ -79,7 +83,7 @@ def select_lane1(p_ego: np.ndarray, grid: BEVGrid = BEVGrid(), cfg: Lane1Config 
     mask = labels == int(np.argmax(counts))
     x, right, left = _rows(mask, grid)
     length, width = lane_shape(x, right, left)
-    out.update(length_m=round(length, 2), width_m=round(width, 2))
+    out.update(region=mask, length_m=round(length, 2), width_m=round(width, 2))
     if length < cfg.min_length:
         out.update(status="rejected", reason=f"shorter than {cfg.min_length:g} m")
         return out

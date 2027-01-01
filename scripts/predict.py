@@ -30,8 +30,10 @@ their cell's prediction, from a virtual camera behind and above the car and from
 Lane 1 (--lane1, a lane model; branch lanes/ego-lane-1; ocgf/evaluation/lane1.py): the lane the car drives in, picked
 from p_ego (the connected region ahead of the car, at least 5 m long and 2.2-5 m wide), with the scan's road-surface
 points in it. <out>/lane1/<frame>.png: the camera image with lane 1 shaded, its road points and a "1" (or "no marked
-lane" when the model sees none, "no lane 1" with the reason when its region fails a limit), the BEV prediction with
-lane 1's outline, and the scan from the top with lane 1's road points coloured. <out>/lane1.jsonl: one line per frame
+lane" when the model sees none, "no lane 1" with the reason and the measured size when its region fails a limit), the
+BEV prediction with lane 1's outline, and the scan from the top with lane 1's road points coloured. All three show the
+predicted road markings (p_lane >= 0.5, yellow), and a rejected region dashed (cyan dots on the image), so the reason
+can be seen: the width is measured on the ego head's region, not between markings. <out>/lane1.jsonl: one line per frame
 (status, reason, length, width, the polygon in BEV metres and in image pixels, the road-point count). The maps get
 lane1_mask and lane1_points (the highlighted points, LiDAR frame); demo_lane1.gif/.mp4 with --video. Predictions only:
 lane 1 has no ground truth, so nothing here is a metric.
@@ -136,6 +138,17 @@ def image_points(grid_uv: np.ndarray, crop_left: int):
     return np.where(outside, np.nan, u), np.where(outside, np.nan, v)
 
 
+def marking_layer(ax, probs, grid: BEVGrid, t: float, colour, zorder: float = 1.5):
+    """The predicted road markings (p_lane >= t, on the finer lane grid) as an opaque layer on a BEV axes (y left on
+    the x axis, reversed; x ahead up), transparent elsewhere."""
+    lane_grid = BEVGrid(grid.x_min, grid.x_max, grid.y_min, grid.y_max, grid.res * probs["road"].shape[0]
+                        / probs["lane"].shape[0])
+    rgba = np.zeros(probs["lane"].shape + (4,))
+    rgba[probs["lane"] >= t] = tuple(colour) + (1.0,)
+    ax.imshow(BEVGrid.to_display(rgba.transpose(2, 0, 1)).transpose(1, 2, 0), interpolation="nearest",
+              extent=(lane_grid.y_max, lane_grid.y_min, lane_grid.x_min, lane_grid.x_max), zorder=zorder)
+
+
 def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int, t: float = 0.5,
                focal_px: float = 552.0, lane_uv=None):
     fig = Figure(figsize=(16, 4.6))
@@ -168,12 +181,7 @@ def draw_frame(path, title, image, probs, grid_uv, grid: BEVGrid, crop_left: int
     bx.plot([0], [0.6], marker="^", ms=9, color="white", mec="black")              # the ego car, facing up
     title = "BEV: free road green, occupied red, unknown dark"
     if "lane" in probs:
-        lane_grid = BEVGrid(grid.x_min, grid.x_max, grid.y_min, grid.y_max, grid.res * probs["road"].shape[0]
-                            / probs["lane"].shape[0])
-        rgba = np.zeros(probs["lane"].shape + (4,))
-        rgba[probs["lane"] >= t] = LANE_PAINT + (1.0,)
-        bx.imshow(BEVGrid.to_display(rgba.transpose(2, 0, 1)).transpose(1, 2, 0), interpolation="nearest",
-                  extent=(lane_grid.y_max, lane_grid.y_min, lane_grid.x_min, lane_grid.x_max))
+        marking_layer(bx, probs, grid, t, LANE_PAINT)
         title += ";\nmarkings yellow, ego lane cyan"
     if "ego" in probs and (probs["ego"] >= t).any():
         gx, gy = grid.center_grid()
@@ -302,6 +310,7 @@ def draw_lidar_frame(path, title, probs, xyz, height, cell, grid: BEVGrid, plane
 
 
 LANE1, LANE1_TEXT = (0.0, 0.8, 1.0), (0.0, 0.35, 0.5)
+MARKING_ON_LIGHT = (0.85, 0.6, 0.0)          # the markings' yellow, darkened to read on the light scan panel
 
 
 def _one_label(ax, u, v, size=15):
@@ -315,17 +324,34 @@ def lane1_caption(lane: dict, n_points: int) -> str:
         return f"lane 1: {lane['length_m']:.1f} m long, {lane['width_m']:.1f} m wide, {n_points} road points"
     if lane["status"] == "no_marked_lane":
         return "no marked lane"
+    region = lane.get("region")
+    if region is not None and region.any():                  # a region was measured: how it failed
+        return (f"no lane 1 ({lane['reason']}; measured {lane['width_m']:.1f} m wide, "
+                f"{lane['length_m']:.1f} m long)")
     return f"no lane 1 ({lane['reason']})"
 
 
 def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xyz, on_lane, grid: BEVGrid,
-                     camera, ground_z, t: float = 0.5, max_points: int = 80000):
+                     camera, ground_z, t: float = 0.5, max_points: int = 80000, lane_uv=None, crop_left: int = 0):
     """Lane 1 on one frame: the camera image (lane 1 shaded, its road points, the "1"; or the status text), the BEV
-    prediction with lane 1's outline, and the scan from the top with lane 1's road points coloured."""
+    prediction with lane 1's outline, and the scan from the top with lane 1's road points coloured. The predicted
+    markings (p_lane >= t; on the image with lane_uv, the lane grid's sampling coordinates) are drawn in yellow on all
+    three; a region a limit rejected is drawn dashed in BEV and as dots on the image, since the width is measured on
+    it (the ego head's region), not between markings."""
     fig = Figure(figsize=(16, 9.6))
     ax = fig.add_axes([0.005, 0.46, 0.99, 0.5])
     ax.imshow(image)
     ok = lane["status"] == "ok"
+    region = lane.get("region")
+    rejected = region if (region is not None and lane["status"] == "rejected" and region.any()) else None
+    gx_c, gy_c = grid.center_grid()
+    if rejected is not None:                                 # the measured region, at its cells' ground points
+        uv, _, vis = project(np.column_stack([gx_c[rejected], gy_c[rejected], ground_z[rejected]]), camera)
+        ax.scatter(uv[vis, 0], uv[vis, 1], s=3, c=[LANE1], marker="o", alpha=0.45, linewidths=0)
+    if "lane" in probs and lane_uv is not None:              # the predicted markings, on top of the lane shading
+        lu, lv = image_points(lane_uv, crop_left)
+        sel = (probs["lane"] >= t) & np.isfinite(lu)
+        ax.scatter(lu[sel], lv[sel], s=4, c=[LANE_PAINT], marker="s", alpha=0.9, linewidths=0, zorder=4)
     if ok and image_poly:
         poly = np.array(image_poly)
         ax.fill(poly[:, 0], poly[:, 1], facecolor=LANE1, alpha=0.25, edgecolor=LANE1, linewidth=1.5)
@@ -350,12 +376,18 @@ def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xy
     gx = lane["rows"][0]
     outline = (np.r_[lane["rows"][2], lane["rows"][1][::-1], lane["rows"][2][:1]],
                np.r_[gx, gx[::-1], gx[:1]]) if ok else None
+    markings = "lane" in probs
     for k, rect in enumerate(([0.07, 0.04, 0.4, 0.38], [0.55, 0.04, 0.4, 0.38])):
         bx = fig.add_axes(rect)
         if k == 0:
             bx.imshow(BEVGrid.to_display(bev_classes(probs, t).transpose(2, 0, 1)).transpose(1, 2, 0),
                       extent=(grid.y_max, grid.y_min, grid.x_min, grid.x_max), interpolation="nearest")
-            bx.set_title("BEV prediction: free road green, occupied red, unknown dark; lane 1 outlined", fontsize=8)
+            if markings:
+                marking_layer(bx, probs, grid, t, LANE_PAINT)
+            bx.set_title("BEV prediction: free road green, occupied red, unknown dark"
+                         + ("; markings yellow" if markings else "")
+                         + ";\nlane 1 outlined" + ("; rejected region dashed" if rejected is not None else ""),
+                         fontsize=8)
         else:
             bx.set_facecolor((0.97, 0.97, 0.98))
             pts = xyz
@@ -364,13 +396,21 @@ def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xy
             bx.scatter(pts[:, 1], pts[:, 0], s=0.15, c=[OTHER], marker=".", linewidths=0)
             if ok:
                 bx.scatter(xyz[on_lane, 1], xyz[on_lane, 0], s=0.6, c=[LANE1], marker=".", linewidths=0)
-            bx.set_title("LiDAR scan from the top: lane 1's road points coloured", fontsize=8)
+            if markings:
+                marking_layer(bx, probs, grid, t, MARKING_ON_LIGHT, zorder=3)
+            bx.set_title("LiDAR scan from the top: lane 1's road points coloured"
+                         + ("; markings yellow" if markings else ""), fontsize=8)
         if outline is not None:
-            bx.plot(*outline, color=LANE1, lw=1.4)
+            bx.plot(*outline, color=LANE1, lw=1.4, zorder=4)
             _one_label(bx, lane["label_xy"][1], lane["label_xy"][0], 11)
         elif k == 0:
-            bx.text(0.5, 0.95, caption, transform=bx.transAxes, ha="center", va="top", fontsize=9,
-                    fontweight="bold", color=LANE1_TEXT, bbox=dict(facecolor="white", edgecolor="none", alpha=0.85))
+            bx.text(0.5, 0.95, caption.replace("; measured", "\nmeasured"), transform=bx.transAxes, ha="center",
+                    va="top", fontsize=9,
+                    fontweight="bold", color=LANE1_TEXT, bbox=dict(facecolor="white", edgecolor="none", alpha=0.85),
+                    zorder=5)
+        if rejected is not None:                             # what the width was measured on
+            bx.contour(gy_c, gx_c, rejected.astype(float), levels=[0.5], colors=[LANE1], linewidths=1.3,
+                       linestyles="dashed", zorder=4)
         bx.plot([0], [0.6], marker="^", ms=9, color="white", mec="black")          # the ego car, facing up
         bx.set_xlim(grid.y_max, grid.y_min)
         bx.set_ylim(grid.x_min, grid.x_max)
@@ -380,6 +420,7 @@ def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xy
         bx.set_ylabel("x (m, ahead)", fontsize=7)
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=80)
+    return fig
 
 
 def write_video(frames_dir: Path, out: Path, fps: int, width: int = 1100, name: str = "demo") -> list[str]:
@@ -509,6 +550,7 @@ def main(argv=None):
             probs = {k: torch.sigmoid(pred[k].float()).cpu().numpy() for k in HEADS + LANE_HEADS if k in pred}
             for i, f in enumerate(batch["frame"].tolist()):
                 p_i = {k: v[i] for k, v in probs.items()}
+                lane_uv = batch["grid_uv_lane"][i].numpy() if "grid_uv_lane" in batch else None
                 free = d_free(p_i)
                 extra = {"c_free": free & (p_i["ego"] >= 0.5)} if "ego" in p_i else {}
                 title = f"{seq.fid(f)} · {model_cfg.mode}" + (f" · {args.perturb}" if args.perturb else "")
@@ -521,12 +563,12 @@ def main(argv=None):
                     l1_rows.append(export_row(seq.fid(f), f, lane, poly, int(on_lane.sum()), l1_cfg))
                     extra.update(lane1_mask=lane["mask"], lane1_points=xyz[on_lane].astype(np.float32))
                     draw_lane1_frame(args.out / "lane1" / f"{f:010d}.png", title, seq.image(f), p_i, lane, poly,
-                                     xyz, on_lane, grid, seq.camera, ground_z)
+                                     xyz, on_lane, grid, seq.camera, ground_z, lane_uv=lane_uv, crop_left=crop_left)
                 np.savez_compressed(args.out / "maps" / f"{f:010d}.npz", d_free=free, **extra,
                                     **{f"p_{k}": v.astype(np.float16) for k, v in p_i.items()})
                 draw_frame(args.out / "frames" / f"{f:010d}.png", title, seq.image(f), p_i,
                            batch["grid_uv"][i].numpy(), grid, crop_left, focal_px=float(seq.camera.K[0, 0]),
-                           lane_uv=batch["grid_uv_lane"][i].numpy() if "grid_uv_lane" in batch else None)
+                           lane_uv=lane_uv)
                 if args.lidar_view:
                     draw_lidar_frame(args.out / "lidar" / f"{f:010d}.png", title + " · LiDAR view", p_i,
                                      *batch_points(batch, i, grid), grid, res.inputs.ground.plane)

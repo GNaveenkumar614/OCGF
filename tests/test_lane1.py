@@ -54,6 +54,19 @@ def test_nothing_at_the_threshold_is_no_marked_lane():
 def test_what_does_not_look_like_the_cars_lane_is_rejected(p_ego, reason):
     out = select_lane1(p_ego)
     assert out["status"] == "rejected" and reason in out["reason"] and not out["mask"].any()
+    # the region a limit rejected is kept for display (what the width was measured on); none when nothing was ahead
+    assert out["region"].any() == (reason != "ahead of the car")
+
+
+def test_the_width_is_measured_on_the_ego_region_and_shown_when_rejected():
+    sys.path.insert(0, str(REPO / "scripts"))
+    import predict
+    out = select_lane1(lane(half=3.5))                     # a whole carriageway: 7 m
+    assert out["width_m"] == pytest.approx(7.0, abs=0.26)
+    assert predict.lane1_caption(out, 0) == (f"no lane 1 (width outside 2.2-5 m; measured {out['width_m']:.1f} m "
+                                             f"wide, {out['length_m']:.1f} m long)")
+    ok = select_lane1(lane())
+    assert ok["region"].sum() == ok["mask"].sum() and predict.lane1_caption(ok, 5).startswith("lane 1:")
 
 
 def test_of_two_regions_the_one_ahead_of_the_car_is_lane_1():
@@ -105,15 +118,26 @@ def test_the_lane1_figure_is_drawn_for_every_status(tmp_path, raw_camera):
              "ego": lane()}
     xyz = np.column_stack([GX.ravel()[::7], GY.ravel()[::7], np.full(GX.size, -1.73)[::7]])
     ground = np.full(GRID.shape, -1.73)
-    for p_ego in (lane(), np.full(GRID.shape, 0.2), lane(x1=6.0)):
+    # the predicted markings on the lane grid (0.125 m): two lines 3.5 m apart, with sampling coordinates in the image
+    lane_grid = BEVGrid(res=0.125)
+    lx, ly = lane_grid.center_grid()
+    paint = np.where((np.abs(np.abs(ly) - 1.75) < 0.1) & (lx > 3.0), 0.9, 0.05)
+    lane_uv = np.stack(np.meshgrid(np.linspace(-0.9, 0.9, lane_grid.shape[1]),
+                                   np.linspace(0.9, -0.2, lane_grid.shape[0])), axis=-1)
+    for k, p_ego in enumerate((lane(), np.full(GRID.shape, 0.2), lane(x1=6.0), lane(half=3.5))):
         out = select_lane1(p_ego)
         on = road_points(np.zeros(len(xyz)), np.ravel_multi_index(GRID.index(xyz[:, 0], xyz[:, 1]), GRID.shape),
                          out["mask"])
         poly = image_polygon(out["rows"], ground, GRID, raw_camera) if out["status"] == "ok" else []
-        path = tmp_path / f"{out['status']}.png"
-        predict.draw_lane1_frame(path, "test", image, {**probs, "ego": p_ego}, out, poly, xyz, on, GRID, raw_camera,
-                                 ground)
-        assert path.stat().st_size > 10_000
+        for with_markings in (False, True):
+            path = tmp_path / f"{k}_{out['status']}_{with_markings}.png"
+            p = {**probs, "ego": p_ego, **({"lane": paint} if with_markings else {})}
+            fig = predict.draw_lane1_frame(path, "test", image, p, out, poly, xyz, on, GRID, raw_camera, ground,
+                                           lane_uv=lane_uv if with_markings else None)
+            assert path.stat().st_size > 10_000
+            # the BEV panel carries the status text exactly when there is no lane 1 (the outline and "1" otherwise)
+            has_text = any(t.get_text().startswith("no ") for t in fig.axes[1].texts)
+            assert has_text == (out["status"] != "ok")
         assert predict.lane1_caption(out, int(on.sum())).startswith(
             {"ok": "lane 1:", "no_marked_lane": "no marked lane", "rejected": "no lane 1"}[out["status"]])
 
