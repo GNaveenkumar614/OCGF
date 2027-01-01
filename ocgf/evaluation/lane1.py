@@ -26,6 +26,7 @@ The polygons are the region's outline row by row (one row every polygon_step met
 x ahead, y left) and, lifted to the ground height and projected, in image pixels (rows whose two edges are in view).
 Road points: scan points within road_band of the ground (z_g) in lane-1 cells.
 """
+
 from __future__ import annotations
 
 from dataclasses import dataclass
