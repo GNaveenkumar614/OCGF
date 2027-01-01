@@ -28,13 +28,15 @@ their cell's prediction, from a virtual camera behind and above the car and from
 --video.
 
 Lane 1 (--lane1, a lane model; branch lanes/ego-lane-1; ocgf/evaluation/lane1.py): the lane the car drives in, picked
-from p_ego (the connected region ahead of the car, at least 5 m long and 2.2-5 m wide), with the scan's road-surface
-points in it. <out>/lane1/<frame>.png: the camera image with lane 1 shaded, its road points and a "1" (or "no marked
-lane" when the model sees none, "no lane 1" with the reason and the measured size when its region fails a limit), the
-BEV prediction with lane 1's outline, and the scan from the top with lane 1's road points coloured. All three show the
-predicted road markings (p_lane >= 0.5, yellow), and a rejected region dashed (cyan dots on the image), so the reason
-can be seen: the width is measured on the ego head's region, not between markings. <out>/lane1.jsonl: one line per frame
-(status, reason, length, width, the polygon in BEV metres and in image pixels, the road-point count). The maps get
+from p_ego (the connected region ahead of the car, reaching at least 5 m beyond 5.3 m ahead, where the lane teacher can
+first label "no lane" (rule D, --lane1-decide-from), and 2.2-5 m wide), with the scan's road-surface points in it.
+<out>/lane1/<frame>.png: the camera image with lane 1 shaded, its road points and a "1" (or "no marked lane" when the
+model sees none, with the reason when its region ends too close to the car; "no lane 1" with the reason and the
+measured size when its region fails a limit), the BEV prediction with lane 1's outline, and the scan from the top with
+lane 1's road points coloured. All three show the predicted road markings (p_lane >= 0.5, yellow), and the measured
+region of a frame without lane 1 dashed (cyan dots on the image), so the reason can be seen: the width is measured on
+the ego head's region, not between markings. <out>/lane1.jsonl: one line per frame (status, reason, length, the length
+beyond 5.3 m, width, the polygon in BEV metres and in image pixels, the road-point count). The maps get
 lane1_mask and lane1_points (the highlighted points, LiDAR frame); demo_lane1.gif/.mp4 with --video. Predictions only:
 lane 1 has no ground truth, so nothing here is a metric.
 """
@@ -322,8 +324,8 @@ def _one_label(ax, u, v, size=15):
 def lane1_caption(lane: dict, n_points: int) -> str:
     if lane["status"] == "ok":
         return f"lane 1: {lane['length_m']:.1f} m long, {lane['width_m']:.1f} m wide, {n_points} road points"
-    if lane["status"] == "no_marked_lane":
-        return "no marked lane"
+    if lane["status"] == "no_marked_lane":                   # with a reason under rule D (lane1.py decide_from)
+        return f"no marked lane ({lane['reason']})" if lane.get("reason") else "no marked lane"
     region = lane.get("region")
     if region is not None and region.any():                  # a region was measured: how it failed
         return (f"no lane 1 ({lane['reason']}; measured {lane['width_m']:.1f} m wide, "
@@ -336,14 +338,15 @@ def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xy
     """Lane 1 on one frame: the camera image (lane 1 shaded, its road points, the "1"; or the status text), the BEV
     prediction with lane 1's outline, and the scan from the top with lane 1's road points coloured. The predicted
     markings (p_lane >= t; on the image with lane_uv, the lane grid's sampling coordinates) are drawn in yellow on all
-    three; a region a limit rejected is drawn dashed in BEV and as dots on the image, since the width is measured on
-    it (the ego head's region), not between markings."""
+    three; the measured region of a frame without lane 1 (a limit rejected it, or under rule D it ends too close to
+    the car) is drawn dashed in BEV and as dots on the image, since the width is measured on it (the ego head's
+    region), not between markings."""
     fig = Figure(figsize=(16, 9.6))
     ax = fig.add_axes([0.005, 0.46, 0.99, 0.5])
     ax.imshow(image)
     ok = lane["status"] == "ok"
     region = lane.get("region")
-    rejected = region if (region is not None and lane["status"] == "rejected" and region.any()) else None
+    rejected = region if (region is not None and not ok and region.any()) else None
     gx_c, gy_c = grid.center_grid()
     if rejected is not None:                                 # the measured region, at its cells' ground points
         uv, _, vis = project(np.column_stack([gx_c[rejected], gy_c[rejected], ground_z[rejected]]), camera)
@@ -386,7 +389,7 @@ def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xy
                 marking_layer(bx, probs, grid, t, LANE_PAINT)
             bx.set_title("BEV prediction: free road green, occupied red, unknown dark"
                          + ("; markings yellow" if markings else "")
-                         + ";\nlane 1 outlined" + ("; rejected region dashed" if rejected is not None else ""),
+                         + ";\nlane 1 outlined" + ("; measured region dashed" if rejected is not None else ""),
                          fontsize=8)
         else:
             bx.set_facecolor((0.97, 0.97, 0.98))
@@ -404,7 +407,8 @@ def draw_lane1_frame(path, title, image, probs, lane: dict, image_poly: list, xy
             bx.plot(*outline, color=LANE1, lw=1.4, zorder=4)
             _one_label(bx, lane["label_xy"][1], lane["label_xy"][0], 11)
         elif k == 0:
-            bx.text(0.5, 0.95, caption.replace("; measured", "\nmeasured"), transform=bx.transAxes, ha="center",
+            bx.text(0.5, 0.95, caption.replace("; measured", "\nmeasured").replace("lane (", "lane\n(")
+                    .replace(" m; ", " m;\n"), transform=bx.transAxes, ha="center",
                     va="top", fontsize=9,
                     fontweight="bold", color=LANE1_TEXT, bbox=dict(facecolor="white", edgecolor="none", alpha=0.85),
                     zorder=5)
@@ -468,6 +472,10 @@ def main(argv=None):
                    help="also draw the scan points coloured by the prediction (<out>/lidar/, demo_lidar.gif)")
     p.add_argument("--lane1", action="store_true",
                    help="a lane model: also mark lane 1 (<out>/lane1/, lane1.jsonl, demo_lane1.gif)")
+    p.add_argument("--lane1-decide-from", type=float, default=Lane1Config.decide_from,
+                   help="m ahead: lane 1 must reach its minimum length beyond this (rule D, ocgf/evaluation/lane1.py; "
+                        "default %(default)s, the camera's first ground view on drive 0000); 0 = the rule before "
+                        "2027-01-01")
     p.add_argument("--fps", type=int, default=10)
     p.add_argument("--batch-size", type=int, default=4)
     p.add_argument("--workers", type=int, default=4)
@@ -543,7 +551,7 @@ def main(argv=None):
     loader = torch.utils.data.DataLoader(data, batch_size=args.batch_size, num_workers=args.workers, collate_fn=collate)
     (args.out / "maps").mkdir(parents=True, exist_ok=True)
     shares, t0 = [], time.time()
-    l1_cfg, l1_rows = Lane1Config(), []
+    l1_cfg, l1_rows = Lane1Config(decide_from=args.lane1_decide_from), []
     with torch.no_grad():
         for batch in loader:
             pred = model(to_device(batch, device))

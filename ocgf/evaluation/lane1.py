@@ -7,10 +7,20 @@ the most cells in the start zone ahead of the car (start_x metres ahead, within 
 line). It is accepted only if it looks like a lane: centre-line length >= min_length and median width (measured across
 the lane, so a curve does not widen it) within [min_width, max_width], the lane teacher's own limits. Statuses:
   ok              lane 1 found
-  no_marked_lane  no cell reaches the threshold: the model sees no marked lane (shown as "no marked lane")
+  no_marked_lane  the model sees no marked lane (shown as "no marked lane"): no cell reaches the threshold, or
+                  (decide_from) lane 1's region reaches less than min_length beyond decide_from (reason given)
   rejected        lane-like cells exist, but none ahead of the car, or the region fails a limit (reason given)
 The width is measured on that region, whatever bounds it: the ego head predicts the region itself, with or without a
-marking the paint head sees. "region" keeps the measured region of a frame rejected by a limit, for display only.
+marking the paint head sees. "region" keeps the measured region of a frame without lane 1, for display only.
+
+decide_from (rule D, 2027-01-01): the lane teacher labels "no lane" only where the camera sees the road beside the
+path, from about 5.3 m ahead (the camera's first ground view, measured on drive 0000, the drive the no-lane labels come
+from), while every frame with a lane labels the cells in front of the car "lane". So the ego head's output closer than
+decide_from was never taught "no lane" and says nothing about it (p_ego 0.75-0.95 there on all ten no-lane frames of
+0000 it trained on). Whether lane 1 exists is therefore decided beyond decide_from: its region must reach min_length
+of centre line there (judged_length_m). An accepted lane 1 is still drawn from the car, length_m is its whole length,
+and the width limits are checked on the whole region. decide_from = 0 gives the rule before 2027-01-01, under which a
+short region is rejected ("shorter than min_length").
 
 The polygons are the region's outline row by row (one row every polygon_step metres ahead): in BEV metres (LiDAR frame:
 x ahead, y left) and, lifted to the ground height and projected, in image pixels (rows whose two edges are in view).
@@ -32,6 +42,7 @@ class Lane1Config:
     start_x: tuple = (0.0, 15.0)      # m ahead: the zone lane 1 must start in ...
     start_half_width: float = 1.0     # ... within this distance of the car's centre line (y = 0)
     min_length: float = 5.0           # m of centre line (the lane teacher's min_lane_length)
+    decide_from: float = 5.3          # m ahead: lane 1 must reach min_length beyond this (rule D, docstring); 0 = off
     min_width: float = 2.2            # m, median across the lane (the teacher's limits)
     max_width: float = 5.0
     road_band: float = 0.15           # m from z_g: a road-surface point (the training targets' ground returns)
@@ -63,11 +74,11 @@ def lane_shape(x: np.ndarray, right: np.ndarray, left: np.ndarray) -> tuple[floa
 
 def select_lane1(p_ego: np.ndarray, grid: BEVGrid = BEVGrid(), cfg: Lane1Config = Lane1Config()) -> dict:
     """Lane 1 from one frame's p_ego [nx, ny] (module docstring): {"status", "reason", "mask" [nx, ny] bool,
-    "region" [nx, ny] bool (the region measured: lane 1, or the one a limit rejected; empty when none was picked),
-    "length_m", "width_m", "rows" (x, y_right, y_left of the polygon rows), "polygon_bev" [[x, y], ...] (left edge
-    ahead, then right edge back), "label_xy"}."""
+    "region" [nx, ny] bool (the region measured: lane 1, or the one without lane 1; empty when none was picked),
+    "length_m", "judged_length_m" (the part beyond decide_from), "width_m", "rows" (x, y_right, y_left of the polygon
+    rows), "polygon_bev" [[x, y], ...] (left edge ahead, then right edge back), "label_xy"}."""
     out = {"status": "no_marked_lane", "reason": None, "mask": np.zeros(grid.shape, bool),
-           "region": np.zeros(grid.shape, bool), "length_m": 0.0,
+           "region": np.zeros(grid.shape, bool), "length_m": 0.0, "judged_length_m": 0.0,
            "width_m": 0.0, "rows": (np.zeros(0), np.zeros(0), np.zeros(0)), "polygon_bev": [], "label_xy": None}
     lane = np.nan_to_num(p_ego, nan=0.0) >= cfg.threshold
     if not lane.any():
@@ -83,7 +94,12 @@ def select_lane1(p_ego: np.ndarray, grid: BEVGrid = BEVGrid(), cfg: Lane1Config 
     mask = labels == int(np.argmax(counts))
     x, right, left = _rows(mask, grid)
     length, width = lane_shape(x, right, left)
-    out.update(region=mask, length_m=round(length, 2), width_m=round(width, 2))
+    judged = lane_shape(*_rows(mask & (gx >= cfg.decide_from), grid))[0] if cfg.decide_from > 0 else length
+    out.update(region=mask, length_m=round(length, 2), judged_length_m=round(judged, 2), width_m=round(width, 2))
+    if cfg.decide_from > 0 and judged < cfg.min_length:      # rule D: no lane on the road the teacher can judge
+        out.update(status="no_marked_lane",
+                   reason=f"{judged:.1f} m of ego lane beyond {cfg.decide_from:g} m; {cfg.min_length:g} m needed")
+        return out
     if length < cfg.min_length:
         out.update(status="rejected", reason=f"shorter than {cfg.min_length:g} m")
         return out
@@ -131,6 +147,7 @@ def road_points(height: np.ndarray, cell: np.ndarray, mask: np.ndarray, cfg: Lan
 def export_row(fid: str, frame: int, lane: dict, image_poly: list, n_points: int, cfg: Lane1Config) -> dict:
     """One line of lane1.jsonl."""
     return {"fid": fid, "frame": int(frame), "status": lane["status"], "reason": lane["reason"],
-            "length_m": lane["length_m"], "width_m": lane["width_m"], "polygon_bev": lane["polygon_bev"],
-            "polygon_image": image_poly, "road_points": int(n_points), "threshold": cfg.threshold,
+            "length_m": lane["length_m"], "judged_length_m": lane["judged_length_m"], "width_m": lane["width_m"],
+            "polygon_bev": lane["polygon_bev"], "polygon_image": image_poly, "road_points": int(n_points),
+            "threshold": cfg.threshold, "decide_from_m": cfg.decide_from,
             "frame_axes": "BEV: LiDAR frame, x ahead, y left, metres; image: original image pixels (u right, v down)"}

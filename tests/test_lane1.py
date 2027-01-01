@@ -1,8 +1,9 @@
 """Lane 1 (branch lanes/ego-lane-1; ocgf/evaluation/lane1.py, predict.py --lane1): the lane the car drives in, picked
 from the ego head. A straight lane ahead is found with its length, width and polygon; nothing at the threshold is
 "no marked lane"; a region not ahead of the car, too short or too narrow is rejected with its reason; of two regions
-the one ahead of the car is lane 1; a curve is measured across the lane, not along the rows; road points are the
-ground points in lane-1 cells; the image polygon lies in the image. predict.py --lane1 writes the figures, lane1.jsonl
+the one ahead of the car is lane 1; a curve is measured across the lane, not along the rows; rule D decides lane 1
+beyond the near zone the lane teacher cannot label "no lane" in (decide_from 5.3 m; 0 gives the earlier rule); road
+points are the ground points in lane-1 cells; the image polygon lies in the image. predict.py --lane1 writes the figures, lane1.jsonl
 and the maps' lane1 keys, and refuses a run without a lane path."""
 import json
 import sys
@@ -35,6 +36,7 @@ def test_a_straight_lane_ahead_is_lane_1():
     poly = np.array(out["polygon_bev"])
     assert poly[:, 1].max() == pytest.approx(1.75, abs=0.13) and poly[:, 1].min() == pytest.approx(-1.75, abs=0.13)
     assert poly[:, 0].min() == pytest.approx(2.125, abs=0.01) and poly[:, 0].max() > 44.0
+    assert out["judged_length_m"] == pytest.approx(39.75, abs=0.01)   # cell rows 5.375-44.875 m: beyond 5.3 m
     lx, ly = out["label_xy"]
     assert abs(lx - CFG.label_x) <= 1.0 and abs(ly) < 0.2
 
@@ -45,14 +47,14 @@ def test_nothing_at_the_threshold_is_no_marked_lane():
     assert select_lane1(np.full(GRID.shape, np.nan))["status"] == "no_marked_lane"
 
 
-@pytest.mark.parametrize("p_ego, reason", [
-    (lane(y_c=8.0), "ahead of the car"),                  # the next lane over only
-    (lane(x1=6.0), "shorter"),                            # 4 m long
-    (lane(half=0.5), "width"),                            # 1 m wide
-    (lane(half=3.5), "width"),                            # 7 m wide: a whole carriageway
+@pytest.mark.parametrize("p_ego, reason, cfg", [
+    (lane(y_c=8.0), "ahead of the car", CFG),             # the next lane over only
+    (lane(x1=6.0), "shorter", Lane1Config(decide_from=0.0)),   # 4 m long (rule D off; with it: no marked lane)
+    (lane(half=0.5), "width", CFG),                       # 1 m wide
+    (lane(half=3.5), "width", CFG),                       # 7 m wide: a whole carriageway
 ])
-def test_what_does_not_look_like_the_cars_lane_is_rejected(p_ego, reason):
-    out = select_lane1(p_ego)
+def test_what_does_not_look_like_the_cars_lane_is_rejected(p_ego, reason, cfg):
+    out = select_lane1(p_ego, cfg=cfg)
     assert out["status"] == "rejected" and reason in out["reason"] and not out["mask"].any()
     # the region a limit rejected is kept for display (what the width was measured on); none when nothing was ahead
     assert out["region"].any() == (reason != "ahead of the car")
@@ -67,6 +69,32 @@ def test_the_width_is_measured_on_the_ego_region_and_shown_when_rejected():
                                              f"wide, {out['length_m']:.1f} m long)")
     ok = select_lane1(lane())
     assert ok["region"].sum() == ok["mask"].sum() and predict.lane1_caption(ok, 5).startswith("lane 1:")
+
+
+def test_rule_d_decides_lane_1_beyond_the_near_zone_the_teacher_cannot_label():
+    """Lane 1 exists only if its region reaches min_length (5 m) beyond decide_from (5.3 m): the teacher never labels
+    "no lane" closer. A region only in the near zone, or one ending 8.8 m ahead (3.5 m beyond), is "no marked lane"
+    with the reason, still measured and kept for display; one ending 10.5 m ahead is lane 1, drawn and measured from
+    the car. decide_from = 0 gives the earlier rule: the 8.8 m region is lane 1, the 4 m one is rejected as short."""
+    sys.path.insert(0, str(REPO / "scripts"))
+    import predict
+    near, stub, enough = lane(x0=0.0, x1=4.0), lane(x0=0.0, x1=8.8), lane(x0=0.0, x1=10.5)
+    for p in (near, stub):
+        out = select_lane1(p)
+        assert out["status"] == "no_marked_lane" and out["reason"].endswith("5 m needed") and not out["mask"].any()
+        assert out["region"].any() and out["judged_length_m"] < CFG.min_length
+    out = select_lane1(stub)
+    assert out["judged_length_m"] == pytest.approx(3.5, abs=0.01) and out["length_m"] == pytest.approx(8.75, abs=0.01)
+    assert predict.lane1_caption(out, 0) == "no marked lane (3.5 m of ego lane beyond 5.3 m; 5 m needed)"
+    assert select_lane1(near)["judged_length_m"] == 0.0
+    ok = select_lane1(enough)
+    assert ok["status"] == "ok" and ok["length_m"] == pytest.approx(10.5, abs=0.01)
+    assert ok["judged_length_m"] == pytest.approx(5.25, abs=0.01) and np.array(ok["polygon_bev"])[:, 0].min() < 0.2
+    old = Lane1Config(decide_from=0.0)
+    assert select_lane1(stub, cfg=old)["status"] == "ok"
+    out = select_lane1(near, cfg=old)
+    assert out["status"] == "rejected" and "shorter" in out["reason"]
+    assert predict.lane1_caption(select_lane1(np.full(GRID.shape, 0.2)), 0) == "no marked lane"
 
 
 def test_of_two_regions_the_one_ahead_of_the_car_is_lane_1():
@@ -108,6 +136,7 @@ def test_the_image_polygon_lies_in_the_image(raw_camera):
     assert (poly[:half, 0] < poly[::-1][:half, 0]).all()     # the left edge left of the right edge in the image
     row = export_row("kitti_raw/d/0000000001", 1, out, poly.tolist(), 12, CFG)
     assert row["status"] == "ok" and row["road_points"] == 12 and json.loads(json.dumps(row)) == row
+    assert row["decide_from_m"] == CFG.decide_from == 5.3 and row["judged_length_m"] == out["judged_length_m"]
 
 
 def test_the_lane1_figure_is_drawn_for_every_status(tmp_path, raw_camera):
